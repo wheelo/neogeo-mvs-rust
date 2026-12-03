@@ -1,0 +1,20 @@
+# build output
+Cargo.lock
+/target/
+/dist/
+/report/
+
+# local ROM sets / BIOS / screenshots of your own run — never committed
+/.roms-local/
+*.zip
+*.zst
+*.7z
+*.rar
+
+# crash logs and local dumps
+*-crash.log
+*.hdat
+*.wav
+
+# macOS
+.DS_Store

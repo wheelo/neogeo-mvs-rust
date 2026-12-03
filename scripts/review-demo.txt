@@ -1,0 +1,31 @@
+# HD atlas review script — format: docs/HD-ATLAS.md
+#
+# One press per line:  <frame>[-<end>] <button>[+<button>...]
+# A review segment:    ## <frame> <label>
+# A comment:           # ...
+#
+# Frames count VBlanks, the same number `hd-check --frames` walks. Buttons are
+#   up down left right a b c d start coin select
+# and a `p2:` prefix targets player 2 (player 1 otherwise). Repeating the same
+# frame on several lines combines the presses.
+#
+# The frame numbers below are the boot stages documented in docs/BIOS-BOOT.md,
+# rounded to VBlanks. They are a **starting point**: run the board once with
+# `--instructions`, read how far your own BIOS gets, then move the presses to the
+# frames your run actually reaches. Nothing here is needed for the boot itself.
+
+## 1 power-on self test
+## 300 calendar and cartridge checks
+## 700 hand-off to the cartridge
+## 1200 attract sequence
+## 2400 title and menus
+2400-2410 coin
+2500-2510 start
+2700-2710 start
+## 4000 match (drives movement and attacks)
+4000-4100 right
+4060 right+a
+4200 left+b
+4300 down+c
+## 4600 pause / menus
+4600-4610 start

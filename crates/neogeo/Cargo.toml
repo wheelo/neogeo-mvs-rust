@@ -1,0 +1,22 @@
+[package]
+name = "neogeo-mvs"
+description = "A readable Neo Geo MVS board model in Rust: 68000, LSPC, Z80 + YM2610, and a 4K presentation pipeline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme = "../../README.md"
+
+# No dependencies on purpose: `cargo build --offline` works on a fresh machine, and an open-source reader
+# can see every line that touches ROM data or the pixels.
+[lib]
+name = "neogeo_mvs"
+path = "lib.rs"
+# rlib for the CLIs and tests, staticlib + cdylib for the apps.
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[[bin]]
+name = "neogeo-mvs"
+path = "main.rs"
+
+[dependencies]

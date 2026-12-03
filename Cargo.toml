@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["crates/neogeo", "games/kof98", "games/kof97"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT"
+
+# One board, many cartridges. `crates/neogeo` is the MVS hardware; each directory under `games/` is a
+# cartridge spec plus its app identity, and depends on the board. Adding a game means adding a table row
+# in `crates/neogeo/src/roms.rs` (the `Game` enum's spec) and a `games/<title>` crate with a 20-line
+# `main.rs` that names it.
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

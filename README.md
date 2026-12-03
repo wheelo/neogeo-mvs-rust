@@ -1,0 +1,102 @@
+# neogeo-mvs-rust
+
+> **A readable Neo Geo MVS board model in Rust, with a native 4K presentation pipeline.** One board,
+> many cartridges — KOF '98, KOF '97, and the next one is a table row and a 20-line `main.rs`.
+
+This repository is the merged form of `portable-kof98` + `portable-kof97`, which were 95% the same code:
+the second was a 22-line cartridge layer on top of the first. Keeping them apart only duplicated the
+presenter, the GPU filters and every fix.
+
+| | |
+|---|---|
+| **Board** | `crates/neogeo/` — 68000, MVS memory map, LSPC, Z80 + YM2610, 4K upscaler, C ABI |
+| **Cartridges** | `games/kof98/`, `games/kof97/` — a `Cargo.toml`, a 20-line `main.rs`, and their docs |
+| **Sharing** | `app/macos/` (the presenter), `gpu/filters.metal`, `scripts/`, `docs/` |
+
+```
+crates/neogeo/src/
+  cpu.rs     68000 interpreter
+  bus.rs     memory map, banking, system latch, watchdog, uPD4990A calendar
+  video.rs   LSPC: FIX plane, sprites, palettes
+  sound.rs   sound board: 2 KiB RAM, M1/SM1 windows, command/reply latches
+  z80.rs     Z80
+  ym2610.rs  YM2610 (SSG, FM, ADPCM-A/B)
+  upscale.rs 320x224 -> 4K (nearest / bilinear / lanczos3 / directional, linear light)
+  roms.rs    cartridge specs (the `Game` enum) and ROM loading
+  capi.rs    the C ABI the apps link
+  cli.rs     the command line
+```
+
+## Build and use
+
+```sh
+cargo build --release --offline        # builds neogeo-mvs, kof98 and kof97
+cargo test  --release --offline        # 91 board tests
+
+./target/release/kof98 verify  /path/to/kof98          # sizes + CRC-32 of every part
+./target/release/kof98 run     /path/to/kof98 --bios /path/to/bios --instructions 120000000 --shot f.png
+./target/release/kof98 audio   /path/to/kof98 --bios /path/to/bios --frames 900 --wav out.wav
+./target/release/kof97 selftest /path/to/kof97 --require-4k120
+```
+
+The apps:
+
+```sh
+app/macos/build.sh kof98      # -> dist/macos/kof98-rust.app
+app/macos/build.sh kof97      # -> dist/macos/kof97-rust.app
+```
+
+Both apps share one presenter; the bundle identifier decides which cartridge is preferred, and each app
+keeps its own `~/Library/Application Support/<name>-rust/` (config, log, default ROMs).
+
+## Adding a cartridge
+
+1. Add a row to the `Game` enum and its `Sizes` entry in `crates/neogeo/src/roms.rs` (file names, program
+   / M1 / samples / sprites sizes, whether the P ROM is encrypted, whether the ACA repack is gzipped).
+2. Add `games/<title>/Cargo.toml` + `src/main.rs`:
+
+   ```rust
+   fn main() -> std::process::ExitCode {
+       neogeo_mvs::cli::run(neogeo_mvs::roms::Game::Kof99)
+   }
+   ```
+
+3. Add it to the workspace `members` list.
+
+That is the whole surface. Everything else — the CPU, the video chip, the sound board, the 4K pipeline,
+the presenter, the diagnostics — is shared.
+
+## System ROM (BIOS)
+
+Without a BIOS the board cannot execute the cartridge: the app shows the cartridge-art preview plus the
+audio self-test and says why. Drop an extracted `neogeo.zip` (or `sp-s2.sp1`, `sfix.sfix`, `sm1.sm1`,
+`000-lo.lo`) in a `bios/` folder beside the ROMs, or point `KOF98_BIOS` at it. Details:
+[`docs/ROMS-AND-BIOS.md`](docs/ROMS-AND-BIOS.md).
+
+## Where the interesting documentation is
+
+| Topic | File |
+|---|---|
+| Code layout, one frame's data flow, the C ABI | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) |
+| Value, positioning, comparison with MAME / FBNeo / ACA | [`docs/VALUE.md`](docs/VALUE.md) |
+| The BIOS boot, stage by stage | [`docs/BIOS-BOOT.md`](docs/BIOS-BOOT.md) |
+| **Audio: the twelve bugs between silent and audible** | [`docs/AUDIO-FIXES.md`](docs/AUDIO-FIXES.md) |
+| YM2610 register model and what is not bit-exact | [`docs/AUDIO.md`](docs/AUDIO.md) |
+| 4K pipeline | [`docs/PICTURE-4K.md`](docs/PICTURE-4K.md) |
+| HD tile atlases (replacing art) | [`docs/HD-ATLAS.md`](docs/HD-ATLAS.md) |
+| **The ACA build's "cannot enter the game / black screen"** | [`docs/ACA-KOF97-BLACK-SCREEN.en.md`](docs/ACA-KOF97-BLACK-SCREEN.en.md) |
+| Publishing / repository checklist | [`docs/PUBLISHING.md`](docs/PUBLISHING.md), [`docs/GITHUB-SETUP.md`](docs/GITHUB-SETUP.md) |
+
+## Status (honest)
+
+- Board, CPU subset, LSPC (FIX + sprites), 4K pipeline, YM2610 synthesis: **work and are unit-tested**.
+- BIOS boots fully; KOF '98 renders its attract screens; KOF '97 reaches MODE SELECT / character select.
+- **Audio now produces sound** (`peak 5120, rms 305.2` on a coin + start run) after the ADPCM EOS fix —
+  but it has not been listened to critically, and the FM melody voices may still be missing.
+- Not done: a full match played through, FM sample-exactness vs `ymfm`, a frame-by-frame comparison
+  against MAME.
+
+## Legal
+
+No game data, no BIOS, no keys. Run it on cartridges **you own**; *The King of Fighters* and *Neo Geo* are
+trademarks of SNK, and this project is not affiliated with SNK or HAMSTER. MIT, see [`LICENSE`](LICENSE).

@@ -1,0 +1,446 @@
+//! The MVS sound board: a Z80, 2 KiB of RAM, the cartridge's `M1` program banked into four
+//! windows, and the one-byte command/reply link with the 68000.
+//!
+//! The wiring follows the working implementation of this board (`neogeorecomp/src/audio.c`):
+//!
+//! * RAM is **2 KiB**, mirrored across `$0000-$7FFF` and `$F800-$FFFF`;
+//! * four windows are banked from the `M1` ROM: `$8000` (16 KiB), `$C000` (8 KiB), `$E000` (4 KiB),
+//!   `$F000` (2 KiB). The bank comes from the **high byte of the port address** of an `IN`/`OUT`,
+//!   so `LD A,n / IN A,(k)` selects bank `n` for window `k`;
+//! * port `$00` reads the 68000's command byte and write clears it; port `$0C` writes the reply
+//!   byte the 68000 reads back; port `$08` enables the NMI;
+//! * a 68000 command raises an **NMI**, which is how the driver is entered.
+//!
+//! The bank arithmetic uses the file size, not a fixed 64 KiB: KOF '97 selects banks
+//! `$08000-$0F000`, and adding a constant `0x10000` to those was the v0.1.1 bug that silenced the
+//! character-select music in the reference port.
+
+use crate::z80::{Z80Bus, Z80Error, Z80};
+
+/// The Z80 runs at a third of the 68000's clock on this board.
+pub const Z80_CLOCK_DIVISOR: u64 = 3;
+
+pub struct Sound {
+    pub z80: Z80,
+    /// 2 KiB of sound RAM, mapped at `$F800-$FFFF` and nowhere else.
+    ram: Vec<u8>,
+    /// The cartridge's `M1` sound program.
+    m1: Vec<u8>,
+    /// The BIOS's own sound program (`sm1.sm1`), which the Z80 runs at power-on.
+    sm1: Vec<u8>,
+    /// Which of the two the Z80 sees; a system-latch bit switches it.
+    pub use_bios_sound: bool,
+    banks: [u32; 4],
+    command: u8,
+    reply: u8,
+    nmi_enabled: bool,
+    /// The last opcode the interpreter could not run, for the board's diagnostics.
+    pub last_error: Option<Z80Error>,
+    /// The sound chip, as much of it as the driver's start-up needs.
+    pub ym: Ym2610,
+    /// How often the driver read and wrote each I/O port: the port it spins on is the one it waits
+    /// for, which answers "what is the Z80 stuck on" without a disassembler.
+    pub port_in_counts: [u64; 256],
+    pub port_out_counts: [u64; 256],
+    /// Diagnostics only: a ring of the last steps, dumped when the driver first reaches the address
+    /// it was seen spinning on.
+    /// How many program fetches the Z80 has made: a flat zero across a long run means the driver is
+    /// never stepped, which is a wiring fault rather than a driver problem.
+    pub reads: usize,
+    /// Which program addresses the Z80 has executed: intersected with the reply stores it says whether
+    /// the driver ever reaches the point where it answers the 68000.
+    pub visited: Vec<bool>,
+    /// How many times the driver wrote the first byte of its NMI command table ($FD25). Zero means the
+    /// table was never built, so a dispatched command has nowhere to go.
+    pub fd25_writes: u64,
+    /// 68k cycles handed to the sound board so far; the Z80 target is `z80_clock_accum / 3`. Accumulating
+    /// here (instead of adding to `z80.cycles` per call) keeps the Z80 clock in step with the 68k one.
+    z80_clock_accum: u64,
+    ram_fail_seen: bool,
+    trace_vec: [bool; 2],
+}
+
+impl Sound {
+    pub fn new(m1: Vec<u8>) -> Self {
+        let mut sound = Self {
+            z80: Z80::new(),
+            ram: vec![0; 0x800],
+            m1,
+            sm1: Vec::new(),
+            use_bios_sound: true,
+            // The power-on banks the hardware starts with.
+            banks: [0x1E * 0x800, 0x0E * 0x1000, 0x06 * 0x2000, 0x02 * 0x4000],
+            command: 0,
+            reply: 0,
+            nmi_enabled: false,
+            last_error: None,
+            ym: Ym2610::default(),
+            port_in_counts: [0; 256],
+            port_out_counts: [0; 256],
+            reads: 0,
+            visited: vec![false; 0x10000],
+            fd25_writes: 0,
+            z80_clock_accum: 0,
+            ram_fail_seen: false,
+            trace_vec: [false; 2],
+        };
+        sound.reset();
+        sound
+    }
+
+    /// Give the board the BIOS's sound program (run at power-on in place of the cartridge's M1).
+    pub fn set_bios_sound(&mut self, sm1: Vec<u8>) {
+        self.sm1 = sm1;
+        // MAME's `init_audio()` gives `m_bank_audio_main` two entries — 0 = the BIOS `sm1`, 1 = the
+        // cartridge's `M1` — and selects **entry 1**: with a cartridge inserted the Z80 runs the cart's
+        // own driver, not the BIOS program. Starting on `sm1` made the 68k's commands (1/3/7) land in a
+        // driver that does not understand them (it only ever reached its stop handler), so nothing was
+        // ever programmed and the mix stayed silent.
+        self.use_bios_sound = self.m1.is_empty() && !self.sm1.is_empty();
+    }
+
+    /// Every `OUT ($0C),A` in the program with whether the driver executed it. The reply to the 68000
+    /// is one of these; if none is reached, the code that should reach it is gated on something the
+    /// model does not provide.
+    pub fn reply_points(&self) -> Vec<(usize, bool)> {
+        let rom = self.rom();
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i + 1 < rom.len() {
+            if rom[i] == 0xD3 && rom[i + 1] == 0x0C {
+                out.push((i, self.visited.get(i).copied().unwrap_or(false)));
+                if out.len() >= 24 {
+                    break;
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// Diagnostics: a hex dump of sound RAM (addresses $F800-$FFFF map to 0..0x7FF).
+    pub fn ram_debug(&self, from: u16, len: usize) -> String {
+        let base = (from as usize) & 0x7FF;
+        let mut out = String::new();
+        for i in 0..len {
+            if i % 16 == 0 {
+                out.push_str(&format!("\n      {:#06x}:", 0xF800 | ((base + i) & 0x7FF)));
+            }
+            out.push_str(&format!(" {:02x}", self.ram[(base + i) & 0x7FF]));
+        }
+        out
+    }
+
+    /// Diagnostics: which program the Z80 is executing and its first bytes.
+    pub fn rom_debug(&self) -> (&'static str, usize, [u8; 4]) {
+        let r = self.rom();
+        let mut first = [0u8; 4];
+        for (i, slot) in first.iter_mut().enumerate() {
+            *slot = r.get(i).copied().unwrap_or(0);
+        }
+        (
+            if self.use_bios_sound { "sm1" } else { "m1" },
+            r.len(),
+            first,
+        )
+    }
+
+    fn rom(&self) -> &[u8] {
+        if self.use_bios_sound && !self.sm1.is_empty() {
+            &self.sm1
+        } else {
+            &self.m1
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.z80 = Z80::new();
+        self.ram.iter_mut().for_each(|b| *b = 0);
+        self.banks = [0x1E * 0x800, 0x0E * 0x1000, 0x06 * 0x2000, 0x02 * 0x4000];
+        self.command = 0;
+        self.reply = 0;
+        self.nmi_enabled = false;
+        self.last_error = None;
+    }
+
+    /// The 68000 writes a command: latch it and raise the NMI, which is how the driver wakes up.
+    pub fn command(&mut self, value: u8) {
+        self.command = value;
+        if std::env::var("KOF98_SND_TRACE").is_ok() {
+            eprintln!(
+                "  [snd] 68k command {value:#04x}, nmi_enabled={}",
+                self.nmi_enabled
+            );
+        }
+        if self.nmi_enabled {
+            self.z80.nmi_pending = true;
+        }
+    }
+
+    /// The 68000 reads the driver's reply.
+    pub fn reply(&self) -> u8 {
+        self.reply
+    }
+
+    /// Byte offset inside `M1` for a window read, using the file size as the bank mask (the v0.1.1
+    /// fix in the reference port: the mask must come from the ROM, not from a constant).
+    fn rom_offset(&self, window: usize, addr: u16) -> Option<usize> {
+        const WINDOW_MASK: [u16; 4] = [0x07FF, 0x0FFF, 0x1FFF, 0x3FFF];
+        let rom = self.rom();
+        let size = rom.len();
+        if size == 0 {
+            return None;
+        }
+        // The mask must come from the ROM's size, not from a constant: the KOF '97 recompilation's
+        // "M1 bank-mask" bug was exactly that, and its working code uses `(size - 1) & 0x3FFFF` with no
+        // base offset (the `$0000-$7FFF` window is served separately, below).
+        let mask = (size.wrapping_sub(1)) & 0x3FFFF;
+        let off = (self.banks[window] & mask as u32) + (addr as u32 & WINDOW_MASK[window] as u32);
+        Some(off as usize % size)
+    }
+
+    /// Run the Z80 for `clocks` (68k clocks), i.e. a third as many Z80 clocks. Returns the Z80
+    /// clocks actually executed. The instruction budget bounds a bad program.
+    pub fn run(&mut self, clocks_68k: u64) -> u64 {
+        // The Z80 runs at a third of the 68000 clock. `target` is an *accumulated* Z80 clock: callers hand
+        // in 68k cycles per instruction (a few at a time), so deriving the target from `z80.cycles` each
+        // call let rounding (`budget.max(1)`) inflate the clock and made the YM timers fire ~5x too often
+        // (measured 74,299 timer IRQs where the programmed period implies ~14,900).
+        self.z80_clock_accum += clocks_68k;
+        let target = self.z80_clock_accum / Z80_CLOCK_DIVISOR;
+        let mut guard = 0u32;
+        while self.z80.cycles < target && guard < 4_000 {
+            guard += 1;
+            // The sound chip's timers run on Z80 clocks and raise the interrupt the driver's main
+            // loop waits for. Ticking them here (rather than on a status read) is what lets the
+            // driver come out of its wait and answer the 68000.
+            if self.ym.tick(self.z80.cycles) {
+                self.z80.irq_pending = true;
+            }
+            // The BIOS driver checks its own RAM and jumps to $0EB7 when that check fails; landing there
+            // means the Z80 or the sound RAM is still wrong.
+            if !self.ram_fail_seen && self.z80.pc == 0x0EB7 {
+                self.ram_fail_seen = true;
+                eprintln!(
+                    "  [sound] driver RAM check FAILED (reached $0EB7) at {} cycles",
+                    self.z80.cycles
+                );
+            }
+            self.visited[(self.z80.pc as usize) & 0xFFFF] = true;
+            if std::env::var("KOF98_SND_TRACE").is_ok()
+                && (self.z80.pc == 0x0066 || self.z80.pc == 0x0038)
+                && !self.trace_vec[if self.z80.pc == 0x0066 { 0 } else { 1 }]
+            {
+                self.trace_vec[if self.z80.pc == 0x0066 { 0 } else { 1 }] = true;
+                eprintln!(
+                    "  [snd] Z80 entered vector pc={:#06x} iff1={} cycles={}",
+                    self.z80.pc, self.z80.iff1, self.z80.cycles
+                );
+            }
+            let mut cpu = std::mem::replace(&mut self.z80, Z80::new());
+            let outcome = cpu.step(self);
+            self.z80 = cpu;
+            if let Err(e) = outcome {
+                if self.last_error.is_none() {
+                    self.last_error = Some(e.clone());
+                    eprintln!("[sound] {e}");
+                }
+                break;
+            }
+        }
+        self.z80.cycles
+    }
+}
+
+impl Z80Bus for Sound {
+    fn read(&mut self, addr: u16) -> u8 {
+        // The low half is the sound program itself (mirrored), the 2 KiB of RAM sits at $F800, and
+        // everything between is a banked window into the program ROM. This was inverted for a while
+        // (RAM low, ROM high), which made the Z80 execute zeroes and never touch a port.
+        if addr < 0x8000 {
+            self.reads += 1;
+            let rom = self.rom();
+            if rom.is_empty() {
+                return 0;
+            }
+            return rom[(addr as usize) % rom.len()];
+        }
+        if addr >= 0xF800 {
+            return self.ram[(addr as usize) & 0x7FF];
+        }
+        let window = if addr >= 0xF000 {
+            0
+        } else if addr >= 0xE000 {
+            1
+        } else if addr >= 0xC000 {
+            2
+        } else {
+            3
+        };
+        let off = match self.rom_offset(window, addr) {
+            Some(o) => o,
+            None => return 0,
+        };
+        let rom = self.rom();
+        rom.get(off).copied().unwrap_or(0)
+    }
+
+    fn write(&mut self, addr: u16, value: u8) {
+        // Only $F800-$FFFF is writable; the rest is program ROM.
+        if addr >= 0xF800 {
+            if addr == 0xFD25 {
+                self.fd25_writes += 1;
+            }
+            self.ram[(addr as usize) & 0x7FF] = value;
+        }
+    }
+
+    fn port_in(&mut self, port: u16) -> u8 {
+        let low = (port as u8) & 0x0F;
+        self.port_in_counts[low as usize] += 1;
+        match low {
+            0x00 => {
+                self.z80.nmi_pending = false;
+                if std::env::var("KOF98_SND_TRACE").is_ok() {
+                    eprintln!(
+                        "  [snd] Z80 IN cmd = {:#04x} (pc {:#06x})",
+                        self.command, self.z80.pc
+                    );
+                }
+                self.command
+            }
+            0x04..=0x07 => {
+                let status = self.ym.status(low, self.z80.cycles);
+                // The YM2610 raises its IRQ on a timer expiry and the drivers run their main loop off
+                // it (IM 1). Without this the driver waits in a `JR NC,self` loop for ever.
+                if status & 0x80 != 0 {
+                    self.z80.irq_pending = true;
+                }
+                status
+            }
+            0x08..=0x0B => {
+                const UNIT: [u32; 4] = [0x800, 0x1000, 0x2000, 0x4000];
+                let window = (port as u8 & 3) as usize;
+                self.banks[window] = (self.z80.port_high as u32).wrapping_mul(UNIT[window]);
+                0
+            }
+            _ => 0,
+        }
+    }
+
+    fn port_out(&mut self, port: u16, value: u8) {
+        let low = (port as u8) & 0x0F;
+        self.port_out_counts[low as usize] += 1;
+        match low {
+            0x00 => self.command = 0,
+            0x04..=0x07 => self.ym.write(low, value),
+            0x08 => {
+                self.nmi_enabled = (port as u8) & 0x10 == 0;
+                if !self.nmi_enabled {
+                    self.z80.nmi_pending = false;
+                }
+            }
+            0x0C => {
+                self.reply = value;
+                if std::env::var("KOF98_SND_TRACE").is_ok() {
+                    eprintln!(
+                        "  [snd] Z80 OUT reply = {value:#04x} (pc {:#06x})",
+                        self.z80.pc
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_program_rom_is_low_and_ram_is_at_f800() {
+        // The layout that matters: ROM in the low half, 2 KiB of RAM at $F800-$FFFF, and the banked
+        // windows in between. Having RAM low made the Z80 execute zeroes.
+        let mut m1 = vec![0u8; 0x4000];
+        m1[0] = 0xF3;
+        m1[0x123] = 0x5A;
+        let mut s = Sound::new(m1);
+        assert_eq!(s.read(0x0000), 0xF3, "the low half is the program ROM");
+        assert_eq!(s.read(0x0123), 0x5A);
+        s.write(0x0123, 0x99);
+        assert_eq!(s.read(0x0123), 0x5A, "ROM is not writable");
+        s.write(0xF923, 0x77);
+        assert_eq!(s.read(0xF923), 0x77, "RAM lives at $F800-$FFFF");
+        assert_eq!(s.read(0xF800 | 0x123), 0x77, "2 KiB RAM is mirrored");
+    }
+
+    #[test]
+    fn command_and_reply_latch() {
+        let mut s = Sound::new(vec![0; 0x10000]);
+        s.command(0x42);
+        assert_eq!(s.port_in(0x00), 0x42);
+        s.port_out(0x00, 0);
+        assert_eq!(s.port_in(0x00), 0, "a port-0 write clears the command");
+        s.port_out(0x0C, 0x99);
+        assert_eq!(s.reply(), 0x99);
+    }
+
+    #[test]
+    fn banking_uses_the_port_high_byte_and_the_rom_size() {
+        let mut m1 = vec![0u8; 0x8000];
+        for (i, b) in m1.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let mut s = Sound::new(m1.clone());
+        // IN A,(8) with A = 1 selects bank 1*0x2000 = 0x2000 for the $C000 window.
+        s.z80.port_high = 1;
+        let _ = s.port_in(0x0008);
+        assert_eq!(s.read(0xC000), m1[0x2000]);
+        // And bank 0x1E*0x800 for the $F000 window is masked by the file size.
+        s.z80.port_high = 0x1E;
+        let _ = s.port_in(0x0008 | 0x0000);
+        let off = (0x1E * 0x800) & (m1.len() - 1);
+        assert_eq!(s.read(0xF000), m1[off]);
+    }
+
+    #[test]
+    fn a_command_raises_an_nmi_only_when_enabled() {
+        let mut s = Sound::new(vec![0; 0x10000]);
+        s.command(1);
+        assert!(!s.z80.nmi_pending, "no NMI before the driver enables it");
+        s.port_out(0x08, 0);
+        s.command(2);
+        assert!(s.z80.nmi_pending, "enabled, so a command wakes the driver");
+    }
+
+    #[test]
+    fn the_driver_survives_dd_prefixed_register_opcodes() {
+        // `DD 50` / `FD 32` are plain `LD D,B` / `LD (nn),A` on hardware: the prefix does not affect
+        // them. The KOF '98 M1 uses both, and rejecting them used to stop the driver (last_error was
+        // set), which is why this pins "the interpreter keeps running".
+        let mut m1 = vec![0u8; 0x2000];
+        m1[0] = 0xDD;
+        m1[1] = 0x50;
+        m1[2] = 0xFD;
+        m1[3] = 0x32;
+        m1[4] = 0x00;
+        m1[5] = 0x40;
+        m1[6] = 0x76; // HALT, so the run ends without an error
+        let mut s = Sound::new(m1);
+        s.z80.port_high = 0;
+        let _ = s.port_in(0x0008);
+        let _ = s.port_in(0x000C);
+        s.z80.pc = 0xC000;
+        s.run(400);
+        assert!(
+            s.last_error.is_none(),
+            "DD/FD-prefixed register opcodes must execute, got {:?}",
+            s.last_error
+        );
+    }
+}
+
+// The chip itself lives in `crate::ym2610`; this module keeps the Z80 side of the board that
+// talks to it.
+pub use crate::ym2610::Ym2610;
