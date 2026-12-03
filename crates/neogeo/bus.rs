@@ -564,6 +564,17 @@ impl Bus for Mvs {
         if a == 0x300001 {
             return 0xFF;
         }
+        // The controller port is an 8-bit byte at the EVEN address (reference io.c `io_read8`:
+        // `$300000` even -> `~p1`, joystick + A/B/C/D, active low). The generic big-endian byte split
+        // at the bottom returned the HIGH byte of the 16-bit pad word (start/coin), so every
+        // direction/button read the game made was garbage and menus (e.g. character select) could not
+        // be navigated. `$300001`/`$340001` stay DIPs/`$FF` (above).
+        if a == 0x300000 {
+            return (self.p1 & 0xFF) as u8;
+        }
+        if a == 0x340000 {
+            return (self.p2 & 0xFF) as u8;
+        }
         // A byte read of an open-bus address answers from the open bus, not from the aligned word's
         // other lane (the `$300001` watchdog read is exactly this).
         if Self::is_open_bus(a) {

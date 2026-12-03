@@ -5,6 +5,13 @@ Dates are the day the change landed in this tree. This project ships **no game d
 ## [Unreleased]
 
 ### Fixed
+- **Player-1 byte reads were byte-swapped.** `read8($300000)` returned the **high** byte of the 16-bit pad
+  word (start/coin) instead of the joystick + A/B/C/D byte the game reads there (reference `io.c`:
+  `$300000` even → `~p1`; `$300001`/`$340001` are DIPs). So every direction/button read was garbage —
+  menus could not be navigated. Fixed for `$300000`/`$340000` (even). Effect: `A` now advances past the
+  attract how-to-play (previously ignored). Verified with `KOF98_SHOTS`: with `A` the flow leaves the
+  how-to-play cards for the next screen (still `$10A786 == 0`, so not yet a live match — the next screen
+  comes up black, which is the current open lead; BGM still needs a real match).
 - **ADPCM played from the wrong place and stopped early.** The YM2610's ADPCM-A/B start/end registers are
   in **256-byte units** (ymfm builds both engines with `address_shift = 8`), but the model hard-coded
   `<< 1` — only the first 128 KiB of the 16 MiB sample ROM was addressable, so a `start=$0000 end=$ffff`
