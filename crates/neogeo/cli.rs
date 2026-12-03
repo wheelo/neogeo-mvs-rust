@@ -1055,6 +1055,16 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
                 .collect()
         })
         .unwrap_or_default();
+    // `KOF98_SHOTS=<f1,f2,...>` + `KOF98_SHOTS_DIR`: render those frames to PNGs in one run.
+    let shots: Vec<usize> = std::env::var("KOF98_SHOTS")
+        .ok()
+        .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .unwrap_or_default();
+    let shots_dir =
+        std::env::var("KOF98_SHOTS_DIR").unwrap_or_else(|_| "/tmp/kof98shots".to_string());
+    if !shots.is_empty() {
+        let _ = std::fs::create_dir_all(&shots_dir);
+    }
     for _ in 0..frames {
         for &(a, v) in &pokes {
             mvs.debug_poke(a, v);
@@ -1107,6 +1117,13 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
             }
         }
         since = 0;
+        if !shots.is_empty() && shots.contains(&board_frame) {
+            let p = std::path::Path::new(&shots_dir).join(format!("f{board_frame:04}.png"));
+            match render_frame_png(&mvs, &set, &p) {
+                Ok(()) => eprintln!("[shot] f{board_frame} -> {}", p.display()),
+                Err(e) => eprintln!("[shot] f{board_frame} failed: {e}"),
+            }
+        }
         if let Some(n) = state_every {
             if n > 0 && board_frame % n == 0 {
                 let r = |x: usize| mvs.work_ram[(0x8000 + x) & 0xFFFF];
@@ -1702,6 +1719,30 @@ fn out_is_markdown(path: &std::path::Path) -> bool {
 /// and coin live in the system ports (`$380000`/`$320001`) and are read from `pads1`/`pads2`.
 fn player_word(pad: crate::bus::Pad) -> u16 {
     (pad.port_bits() & 0x00FF) | 0xFF00
+}
+
+/// Render the board's current frame to a PNG (native 320x224). Shared by the single-shot path and
+/// the `KOF98_SHOTS` multi-shot capture so a dense trace is one run.
+fn render_frame_png(
+    mvs: &crate::bus::Mvs,
+    set: &crate::roms::RomSet,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    let mut lspc = crate::video::Lspc::new();
+    lspc.set_zoom_rom(&mvs.l0);
+    lspc.set_animation(mvs.anim_counter, mvs.anim_disabled);
+    let fix_rom: &[u8] = if mvs.fix_from_bios && !mvs.bios_fix.is_empty() {
+        &mvs.bios_fix
+    } else {
+        &set.fix
+    };
+    let mut pal = mvs.visible_palette().to_vec();
+    if pal.iter().filter(|&&w| w != 0).count() < 16 {
+        pal = ctx_preview_palette();
+    }
+    let frame = lspc.render(&mvs.vram, &pal, fix_rom, &set.sprites);
+    std::fs::write(path, Png::encode(frame.width, frame.height, &frame.rgba))
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 fn cmd_run(args: &[String], game: Game) -> Result<(), String> {
