@@ -850,6 +850,21 @@ impl Mvs {
         // put every write at half its intended offset, which is why the BIOS's text landed at
         // $3800 instead of $7000.
         let i = self.vram_addr as usize % VRAM_WORDS;
+        // Diagnosis: KOF '98 blanks its own layers around frame 600 (every x-ctl becomes $be00, every
+        // y-ctl 0, so the whole frame is palette index 0). Log the first zero written into the FIX map
+        // ($7000) and the sprite Y-control block ($8200) together with the 68k PC that did it — that PC
+        // names the code path that decided to clear the screen.
+        if value == 0 && self.cycles > 110_000_000 && std::env::var_os("KOF98_VRAM_TRACE").is_some() {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static FIX: AtomicBool = AtomicBool::new(false);
+            static SPR: AtomicBool = AtomicBool::new(false);
+            if (0x7000..0x7500).contains(&i) && !FIX.swap(true, Ordering::Relaxed) {
+                eprintln!("[vram] first zero into FIX ${i:04x} from pc ${:06x}", self.cpu_pc);
+            }
+            if (0x8200..0x8700).contains(&i) && !SPR.swap(true, Ordering::Relaxed) {
+                eprintln!("[vram] first zero into sprite Y ${i:04x} from pc ${:06x}", self.cpu_pc);
+            }
+        }
         if odd {
             self.vram[i] = (self.vram[i] & 0xFF00) | value as u16;
             self.vram_addr = (self.vram_addr + self.vram_mod) % VRAM_WORDS as u32;
@@ -863,6 +878,19 @@ impl Mvs {
             0x0000 => self.vram_addr = value as u32,
             0x0002 => {
                 let i = self.vram_addr as usize % VRAM_WORDS;
+                // Diagnosis (see lspc_write_byte): the first word-wide zero written into the FIX map or
+                // the sprite Y-control block, with the 68k PC that did it.
+                if value == 0 && self.cycles > 110_000_000 && std::env::var_os("KOF98_VRAM_TRACE").is_some() {
+                    use std::sync::atomic::{AtomicBool, Ordering};
+                    static FIX: AtomicBool = AtomicBool::new(false);
+                    static SPR: AtomicBool = AtomicBool::new(false);
+                    if (0x7000..0x7500).contains(&i) && !FIX.swap(true, Ordering::Relaxed) {
+                        eprintln!("[vram] first zero word into FIX ${i:04x} from pc ${:06x}", self.cpu_pc);
+                    }
+                    if (0x8200..0x8700).contains(&i) && !SPR.swap(true, Ordering::Relaxed) {
+                        eprintln!("[vram] first zero word into sprite Y ${i:04x} from pc ${:06x}", self.cpu_pc);
+                    }
+                }
                 self.vram[i] = value;
                 // Which 0x100-word block was written: answers "does the game ever write the
                 // sprite list at $8600, and if not, where does it keep it?"

@@ -101,11 +101,12 @@ audio self-test and says why. Drop an extracted `neogeo.zip` (or `sp-s2.sp1`, `s
   but it has not been listened to critically, and the FM melody voices may still be missing.
 - Not done: a full match played through, FM sample-exactness vs `ymfm`, a frame-by-frame comparison
   against MAME.
-- **KOF '98 blanks its own layers** about 10 s in: frame ~550 still draws all 71,680 pixels, frame ~625
+- **KOF '98 blanks its own sprites** about 10 s in: frame ~550 still draws all 71,680 pixels, frame ~625
   draws 8,898 (the DAC-black count), while the palette *grows* from 3,013 to 3,454 entries with
-  `palette_bank=0` — so every pixel is palette index 0 over the backdrop, i.e. the game stopped submitting
-  sprites and FIX. That is why work RAM never shows a round starting (`10A83A` stays 0) and why nothing
-  queues BGM (`$FA1D`/`$FA1E` stay 0, `$0799` is never called).
+  `palette_bank=0`. A VRAM write probe now names the code: after frame 550 the first zero into the sprite
+  Y-control block comes from **cartridge `pc $00A968`** (`$828D` = sprite 141), and nothing zeroes the FIX
+  map — so the frame is the backdrop alone. That is why work RAM never shows a round starting (`10A83A`
+  stays 0) and why nothing queues BGM (`$FA1D`/`$FA1E` stay 0, `$0799` is never called).
 
 ## Docker (board only)
 
