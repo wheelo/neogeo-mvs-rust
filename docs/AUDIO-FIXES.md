@@ -231,11 +231,10 @@ audio around 18 s, silence either side. Two candidates, both cheap to settle nex
 2. **`$0306` (ADPCM-A per-channel end) is never exercised** — we only ever see the ADPCM-B bit (7) set, so
    the ADPCM-A half of the chain is untested; if the drum track is ADPCM-A, it ends once and stops.
 
-One concrete code difference found while checking: ymfm stops a segment at
-`(curaddress == ((end + 1) << address_shift()) - 1)` with `address_shift()` derived from the register
-`dram_8bit`/`rom_ram` bits, while this model hard-codes `<< 1` and compares with `>=`. The end value is
-the same for shift 1, but a set `dram_8bit` bit would make the addresses disagree — worth confirming
-against the driver's `$10` writes.
+One concrete code difference was found here and is now fixed (section 13): ymfm builds **both** ADPCM
+engines with `address_shift = 8`, so the 16-bit start/end registers count 256-byte units and span the
+whole 16 MiB sample ROM. This model hard-coded `<< 1` (128 KiB) *and* its ADPCM-B key-on read the SSG
+registers instead of `$12`/`$13`, so a segment stopped after ~128 KiB — the single burst.
 
 ### Measured: nothing ever queues a song
 
@@ -254,6 +253,38 @@ That rules out both earlier candidates and leaves one place to look: the code th
 (a "play song N" entry). It is not in the command NMI (only 1 and 3 act), not in `$0E20`'s init, and not in
 the part of `$194C` read so far — so it is either in the rest of the timer ISR (after `$19A5`) or reached
 from a cartridge-side write this model does not perform yet.
+
+## 13. ADPCM start/end registers are in 256-byte units — and ADPCM-B read the wrong registers
+
+Two bugs sat together in the ADPCM addressing and together explain the "one burst then silence" shape
+of the music.
+
+**The unit.** The YM2610's ADPCM-A and ADPCM-B start/end registers count **256-byte units**: ymfm builds
+both engines with `address_shift = 8` (`ym2610::ym2610`: `m_adpcm_a(intf, 8), m_adpcm_b(intf, 8)`). A
+16-bit register times 256 spans the 16 MiB sample ROM exactly. This model hard-coded `<< 1`, which can
+only reach the first **128 KiB**: every segment played from the wrong place, and a segment whose end
+register was `$ffff` (start `$0000`, i.e. "play the whole ROM") hit EOS after 128 KiB instead of 16
+MiB. That is the single burst.
+
+**The register bank.** ADPCM-B's key-on read its start address from `regs[0][$02]/[$03]` — the **SSG**
+registers — instead of its own `$12`/`$13` (`adpcm_b_regs[2..4]`). The start was therefore an SSG tone
+value, not the sample pointer. The end/restart path already used the right pair; only key-on did not.
+
+Fixed: one `ADPCM_ADDRESS_SHIFT = 8` for every start, end and limit; key-on reads `adpcm_b_regs[2..4]`;
+and the end check runs when about to fetch a byte (ymfm's `m_curnibble == 0`), so the last byte's low
+nibble still plays. Measured on the same 3000-frame coin+start run:
+
+| | before | after |
+|---|---|---|
+| ADPCM-B key-on | `start=$0000 end=$ffff`, but keyed from SSG `$35` (offset `$6a`) | `start=$000000 end=$ffffff` |
+| non-zero audio samples | 97,954 | **116,062** |
+| rms | 324.6 | **335.8** |
+
+Pinned by two tests (`adpcm_{a,b}_start_register_counts_256_byte_units`) that put a loud pattern at
+offset 256 and key on with start register `1`: a `<< 1` decoder reads offset 2 (silence) and fails.
+
+This does **not** by itself make the BGM audible: whether the driver ever *queues* a song is a separate,
+game-side question (below), and a 50 s run still ends with `$FA1D`/`$FA1E` at zero.
 
 ## What is still open
 

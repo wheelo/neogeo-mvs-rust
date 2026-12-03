@@ -5,6 +5,13 @@ Dates are the day the change landed in this tree. This project ships **no game d
 ## [Unreleased]
 
 ### Fixed
+- **ADPCM played from the wrong place and stopped early.** The YM2610's ADPCM-A/B start/end registers are
+  in **256-byte units** (ymfm builds both engines with `address_shift = 8`), but the model hard-coded
+  `<< 1` — only the first 128 KiB of the 16 MiB sample ROM was addressable, so a `start=$0000 end=$ffff`
+  segment ("the whole ROM") hit EOS after 128 KiB. ADPCM-B key-on also read its start from the **SSG**
+  registers instead of its own `$12`/`$13`. Fixed both; pinned by
+  `ym2610::tests::adpcm_{a,b}_start_register_counts_256_byte_units`. On a 3000-frame coin+start run,
+  non-zero audio samples rose 97,954 → 116,062 (rms 324.6 → 335.8).
 - **The macOS app could not play any audio at all.** The presenter built one 1-second `AVAudioPCMBuffer` of
   **int16 interleaved** PCM and looped it through an `AVAudioPlayerNode`; that combination was silent, and
   even when it works it is a canned self-test, never the game. Audio is now an `AVAudioSourceNode` with a
@@ -53,6 +60,13 @@ Dates are the day the change landed in this tree. This project ships **no game d
   `M1` and the BIOS `sm1.sm1` are handed to the board now; `audio` output is non-zero.
 
 ### Added
+- **VRAM blanking probe records a PC *history*, not one address.** `KOF98_VRAM_TRACE=1` now prints the last
+  eight fetch addresses (a ring in `cpu.rs`, pushed from `Bus::set_cpu_pc`), oldest-first, next to the PC
+  that first zeroes the sprite/FIX blocks — enough to tell "jumped into empty cartridge space" from
+  "already sliding through NOPs". `KOF98_VRAM_TRACE=1` now also dumps the whole 68k register file at that
+  write (`A0`/`A1` name the copy's source and destination), and `KOF98_WATCH_RAM=<hex>` reports the
+  cartridge PC that first zeroes that work-RAM address after the boot clear. Together they pinned the
+  KOF '98 blank to the sprite-upload routine's `$ad2c` clear loop, gated by `A5+$2789`.
 - **`1` info panel** (semi-transparent, above the Metal layer): FPS, drawable size, filter, run speed,
   frame count and the hotkey list. `KOF98_HUD=1` starts it visible.
 - `KOF98_SHOT_UI=<png>`: write the window's **view tree** (so the panel is included) to a PNG at

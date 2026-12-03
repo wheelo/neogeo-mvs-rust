@@ -17,7 +17,7 @@
 //! (Those five base addresses are the only ones a reader needs to change if a variant board
 //! disagrees; they are named constants below.)
 
-use crate::cpu::Bus;
+use crate::cpu::{Bus, PcHistory};
 use crate::video::Lspc;
 
 pub const WORK_RAM_SIZE: usize = 64 * 1024;
@@ -163,11 +163,20 @@ pub struct Mvs {
     /// fetch). Write-only and unmapped reads answer with the word there — the 68000 open bus —
     /// exactly as MAME's `unmapped_r` (`space.read_word(m_maincpu->pc())`).
     cpu_pc: u32,
+    /// The last eight fetch addresses, newest last. A single PC cannot say whether the CPU jumped into
+    /// empty cartridge space or was mid-instruction; a short history can.
+    pc_hist: PcHistory,
     /// Guards `open_bus` against a read that itself lands on an open-bus address.
     open_bus_recurse: bool,
     /// The first address the program touched that this board model does not provide (the system
     /// ROM is the usual one). `None` while every access landed in modelled memory.
     pub unmapped: Option<u32>,
+    /// Set once, when the sprite-Y blanking write fires (see `lspc_write`); the CLI dumps the CPU
+    /// registers at that moment so the copy's source pointer can be read.
+    pub blank_hit: Option<u32>,
+    /// Optional forensic watch: log (once) the PC that writes a zero into this work-RAM address.
+    /// Set from `KOF98_WATCH_RAM=<hex>`; answers "who zeroed the sprite source".
+    pub watch_ram: Option<u32>,
 }
 
 impl Mvs {
@@ -240,8 +249,18 @@ impl Mvs {
             raster_due: None,
             raster_delta: 0,
             cpu_pc: 0,
+            pc_hist: PcHistory::new(),
             open_bus_recurse: false,
             unmapped: None,
+            blank_hit: None,
+            // `KOF98_WATCH_RAM=<hex>` (absolute work-RAM address) switches on the one-shot forensic.
+            watch_ram: std::env::var("KOF98_WATCH_RAM").ok().and_then(|s| {
+                u32::from_str_radix(
+                    s.trim().trim_start_matches("0x").trim_start_matches('$'),
+                    16,
+                )
+                .ok()
+            }),
         }
     }
 
@@ -507,6 +526,7 @@ impl Mvs {
 impl Bus for Mvs {
     fn set_cpu_pc(&mut self, pc: u32) {
         self.cpu_pc = pc & 0x00FF_FFFF;
+        self.pc_hist.push(self.cpu_pc);
     }
 
     fn read8(&mut self, addr: u32) -> u8 {
@@ -661,6 +681,7 @@ impl Bus for Mvs {
             0x100000..=0x1FFFFF => {
                 let i = (addr - 0x100000) as usize & (WORK_RAM_SIZE - 1);
                 self.work_ram[i] = value;
+                self.watch_ram_hit(i, value == 0);
             }
             // MAME maps the whole $2FFFF0-$2FFFFF window to `write_banksel`; KOF '98 writes the
             // selector at $2FFFFE, so a decoder that stopped at $2FFFF1 swallowed it and the cart
@@ -725,6 +746,7 @@ impl Bus for Mvs {
                 let i = (addr - 0x100000) as usize & (WORK_RAM_SIZE - 1);
                 self.work_ram[i] = (value >> 8) as u8;
                 self.work_ram[i + 1] = value as u8;
+                self.watch_ram_hit(i, value == 0);
             }
             0x2FFFF0..=0x2FFFFF => self.set_bank(value),
             0x300000..=0x31FFFF => self.kick_watchdog(),
@@ -766,6 +788,28 @@ impl Bus for Mvs {
 }
 
 impl Mvs {
+    /// One-shot forensic: when `KOF98_WATCH_RAM` names a work-RAM address, report the PC that
+    /// first writes a zero there. `cpu_pc` is the next-fetch address, i.e. the store + 2.
+    fn watch_ram_hit(&mut self, i: usize, zero: bool) {
+        if !zero {
+            return;
+        }
+        // Ignore the BIOS boot clear (~$C11054 at power-on); the interesting clear is the one the
+        // game does just before it blanks the list, near the 110M-cycle gate.
+        if self.cycles < 100_000_000 {
+            return;
+        }
+        let Some(w) = self.watch_ram else { return };
+        let wi = (w.wrapping_sub(0x100000) as usize) & (WORK_RAM_SIZE - 1);
+        if wi == i {
+            eprintln!(
+                "[watch] zero word into work RAM ${i:04x} from pc ${:06x} at cycles {}",
+                self.cpu_pc, self.cycles
+            );
+            self.watch_ram = None;
+        }
+    }
+
     /// The half of palette RAM the LSPC is currently reading (MAME `set_palette_bank`: the latch
     /// bit selects offset `0x1000`, and the chip always renders from the selected bank). The
     /// renderer therefore has to be handed this slice, not the whole array: with the bank inverted
@@ -854,15 +898,25 @@ impl Mvs {
         // y-ctl 0, so the whole frame is palette index 0). Log the first zero written into the FIX map
         // ($7000) and the sprite Y-control block ($8200) together with the 68k PC that did it — that PC
         // names the code path that decided to clear the screen.
-        if value == 0 && self.cycles > 110_000_000 && std::env::var_os("KOF98_VRAM_TRACE").is_some() {
+        if value == 0 && self.cycles > 110_000_000 && std::env::var_os("KOF98_VRAM_TRACE").is_some()
+        {
             use std::sync::atomic::{AtomicBool, Ordering};
             static FIX: AtomicBool = AtomicBool::new(false);
             static SPR: AtomicBool = AtomicBool::new(false);
             if (0x7000..0x7500).contains(&i) && !FIX.swap(true, Ordering::Relaxed) {
-                eprintln!("[vram] first zero into FIX ${i:04x} from pc ${:06x}", self.cpu_pc);
+                eprintln!(
+                    "[vram] first zero into FIX ${i:04x} from pc ${:06x}  pc history (oldest..newest) {:06x?}",
+                    self.cpu_pc,
+                    self.pc_hist.to_vec()
+                );
             }
             if (0x8200..0x8700).contains(&i) && !SPR.swap(true, Ordering::Relaxed) {
-                eprintln!("[vram] first zero into sprite Y ${i:04x} from pc ${:06x}", self.cpu_pc);
+                eprintln!(
+                    "[vram] first zero into sprite Y ${i:04x} from pc ${:06x}  pc history (oldest..newest) {:06x?}",
+                    self.cpu_pc,
+                    self.pc_hist.to_vec()
+                );
+                self.blank_hit = Some(i as u32);
             }
         }
         if odd {
@@ -880,15 +934,27 @@ impl Mvs {
                 let i = self.vram_addr as usize % VRAM_WORDS;
                 // Diagnosis (see lspc_write_byte): the first word-wide zero written into the FIX map or
                 // the sprite Y-control block, with the 68k PC that did it.
-                if value == 0 && self.cycles > 110_000_000 && std::env::var_os("KOF98_VRAM_TRACE").is_some() {
+                if value == 0
+                    && self.cycles > 110_000_000
+                    && std::env::var_os("KOF98_VRAM_TRACE").is_some()
+                {
                     use std::sync::atomic::{AtomicBool, Ordering};
                     static FIX: AtomicBool = AtomicBool::new(false);
                     static SPR: AtomicBool = AtomicBool::new(false);
                     if (0x7000..0x7500).contains(&i) && !FIX.swap(true, Ordering::Relaxed) {
-                        eprintln!("[vram] first zero word into FIX ${i:04x} from pc ${:06x}", self.cpu_pc);
+                        eprintln!(
+                            "[vram] first zero word into FIX ${i:04x} from pc ${:06x}  pc history (oldest..newest) {:06x?}",
+                            self.cpu_pc,
+                            self.pc_hist.to_vec()
+                        );
                     }
                     if (0x8200..0x8700).contains(&i) && !SPR.swap(true, Ordering::Relaxed) {
-                        eprintln!("[vram] first zero word into sprite Y ${i:04x} from pc ${:06x}", self.cpu_pc);
+                        eprintln!(
+                            "[vram] first zero word into sprite Y ${i:04x} from pc ${:06x}  pc history (oldest..newest) {:06x?}",
+                            self.cpu_pc,
+                            self.pc_hist.to_vec()
+                        );
+                        self.blank_hit = Some(i as u32);
                     }
                 }
                 self.vram[i] = value;

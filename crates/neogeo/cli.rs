@@ -1027,6 +1027,17 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
         const CYCLES_PER_48K: u64 = 250; // 12 MHz / 48 kHz
         while since < FRAME_CYCLES {
             let cycles = cpu.step(&mut mvs).map_err(|e| format!("{e}"))?;
+            if let Some(vram) = mvs.blank_hit.take() {
+                // The sprite blanking write: dump the whole register file so the copy's source and
+                // destination pointers (A0/A1) can be read; then watch that source with
+                // KOF98_WATCH_RAM=<hex> to find who zeroed it.
+                eprintln!(
+                    "[vram] blank hit VRAM ${vram:04x}: pc=${:06x} sr=${:04x}\n  D0-7 [{:08x},{:08x},{:08x},{:08x},{:08x},{:08x},{:08x},{:08x}]\n  A0-7 [{:08x},{:08x},{:08x},{:08x},{:08x},{:08x},{:08x},{:08x}]",
+                    cpu.pc, cpu.sr,
+                    cpu.d[0], cpu.d[1], cpu.d[2], cpu.d[3], cpu.d[4], cpu.d[5], cpu.d[6], cpu.d[7],
+                    cpu.a[0], cpu.a[1], cpu.a[2], cpu.a[3], cpu.a[4], cpu.a[5], cpu.a[6], cpu.a[7],
+                );
+            }
             let step = cycles.max(4) as u64;
             since += step;
             mvs.cycles += step;
@@ -1187,7 +1198,9 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
         // (player 1 mode/characters, energy, the MVS/AES bit) for a real-hardware cross-check.
         println!(
             "  sound RAM $FDDE..$FDF0: {:02x?}",
-            (0..0x12).map(|i| mvs.sound.ram_byte(0xFDDE + i)).collect::<Vec<u8>>()
+            (0..0x12)
+                .map(|i| mvs.sound.ram_byte(0xFDDE + i))
+                .collect::<Vec<u8>>()
         );
         println!(
             "  work RAM (cheat table): 10A83A timer={:#04x} 10A849 mode={:#04x} 10A84B..4D chars={} 108239 energy={:#04x} 10FD82 mvsaes={:#04x}",
@@ -1750,10 +1763,12 @@ fn cmd_run(args: &[String], game: Game) -> Result<(), String> {
                 mvs.display_control, mvs.raster_pending, mvs.vblank_pending, mvs.irq3_pending, mvs.palette_bank
             );
             println!(
-                "video state after {} instructions: VRAM {lit_vram}/{} words written, palette {lit_pal}/{} entries set, sprite anim counter {} (speed {}, {})",
+                "video state after {} instructions: VRAM {lit_vram}/{} words written, palette {lit_pal}/{} entries set (bank0 {} / bank1 {}), sprite anim counter {} (speed {}, {})",
                 opts.instructions,
                 mvs.vram.len(),
                 mvs.palette.len(),
+                mvs.palette[..0x1000.min(mvs.palette.len())].iter().filter(|&&w| w != 0).count(),
+                mvs.palette[0x1000.min(mvs.palette.len())..].iter().filter(|&&w| w != 0).count(),
                 mvs.anim_counter & 0x07,
                 mvs.anim_speed,
                 if mvs.anim_disabled { "disabled" } else { "enabled" }

@@ -97,16 +97,25 @@ audio self-test and says why. Drop an extracted `neogeo.zip` (or `sp-s2.sp1`, `s
 
 - Board, CPU subset, LSPC (FIX + sprites), 4K pipeline, YM2610 synthesis: **work and are unit-tested**.
 - BIOS boots fully; KOF '98 renders its attract screens; KOF '97 reaches MODE SELECT / character select.
-- **Audio now produces sound** (`peak 5120, rms 305.2` on a coin + start run) after the ADPCM EOS fix —
-  but it has not been listened to critically, and the FM melody voices may still be missing.
+- **Audio now produces sound** after the ADPCM EOS fix (`peak 5120, rms 305.2` on an early coin + start
+  run). ADPCM addressing is fixed too now: the start/end registers count 256-byte units and ADPCM-B reads
+  its own `$12`/`$13`, so on the same run non-zero samples rose 97,954 → 116,062 (rms 324.6 → 335.8). It has
+  still not been listened to critically, and the FM melody voices may still be missing.
 - Not done: a full match played through, FM sample-exactness vs `ymfm`, a frame-by-frame comparison
   against MAME.
 - **KOF '98 blanks its own sprites** about 10 s in: frame ~550 still draws all 71,680 pixels, frame ~625
   draws 8,898 (the DAC-black count), while the palette *grows* from 3,013 to 3,454 entries with
-  `palette_bank=0`. A VRAM write probe now names the code: after frame 550 the first zero into the sprite
-  Y-control block comes from **cartridge `pc $00A968`** (`$828D` = sprite 141), and nothing zeroes the FIX
-  map — so the frame is the backdrop alone. That is why work RAM never shows a round starting (`10A83A`
-  stays 0) and why nothing queues BGM (`$FA1D`/`$FA1E` stay 0, `$0799` is never called).
+  `palette_bank=0`. A VRAM write probe (`KOF98_VRAM_TRACE=1`) now records the **last eight fetch
+  addresses**: the first zero into sprite Y (`$828D`, sprite 141) comes from `pc $00A968`, and the history
+  `[00a85e, 00a860, …, 00a868, 00a966, 00a968]` shows an even run of code up to `$00a868` and then a jump
+  to `$00a966`. The register dump at the write gives `A0=$0010ae72` (source), `A1=$003c0000` (LSPC), and
+  `KOF98_WATCH_RAM=10ae70` names the culprit: cartridge `pc $00ad2e`, the `MOVE.L D0,(A0)+`/`DBRA` loop at
+  `$ad2c` that clears 256 bytes at `A5+$2E70`. That loop is in the sprite-upload routine at `$ac76`, which
+  uploads the cleared block to the sprite-Y window when the layer-control byte `A5+$2789` says "off" — so
+  the blank is the game **deliberately turning the sprite layer off**, not a bad jump. It never turns it
+  back on: nothing re-enables `A5+$2789` or rebuilds `$10AE70`. Work RAM
+  still never shows a round starting (`10A83A` stays 0), and nothing queues BGM (`$FA1D`/`$FA1E` stay 0,
+  `$0799` is never called).
 
 ## Docker (board only)
 

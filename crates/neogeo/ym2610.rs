@@ -41,6 +41,13 @@ const ADPCM_STEPS: [i32; 49] = [
 
 const STEP_INC: [i32; 8] = [-1, -1, -1, -1, 2, 5, 7, 9];
 
+/// The YM2610's ADPCM-A and ADPCM-B address/limit registers count **256-byte units**: ymfm builds
+/// both engines with `address_shift = 8` (`ym2610::ym2610`: `m_adpcm_a(intf, 8), m_adpcm_b(intf, 8)`),
+/// so a 16-bit register times 256 spans the 16 MiB sample ROM exactly. Shifting by 1 (the old code)
+/// could only reach the first 128 KiB, so every segment played from the wrong place and stopped
+/// early — which is why KOF '98's ADPCM-B stream went quiet after one burst.
+const ADPCM_ADDRESS_SHIFT: usize = 8;
+
 /// One ADPCM-A channel (six of them).
 #[derive(Clone, Copy, Default)]
 struct AdpcmA {
@@ -466,7 +473,8 @@ impl Ym2610 {
                         self.adpcm_a[ch].playing = false;
                         self.adpcm_a[ch].signal = 0;
                     } else {
-                        let start = self.adpcm_start(ch) << 1; // 256-byte units, nibble-addressed
+                        // A start address register is in 256-byte units (`<< ADPCM_ADDRESS_SHIFT`).
+                        let start = self.adpcm_start(ch) << ADPCM_ADDRESS_SHIFT;
                         self.adpcm_a[ch] = AdpcmA {
                             playing: true,
                             address: start,
@@ -509,16 +517,22 @@ impl Ym2610 {
                     eprintln!("[ym] ADPCM-B control $10 = {value:#04x}");
                 }
             }
-            if std::env::var_os("KOF98_YM_TRACE").is_some() && (reg == 0x01 || reg == 0x0b) {
-                eprintln!("[ym] ADPCM-B ${:02x} = {value:#04x}", reg + 0x10);
-            }
             if value & 0x01 != 0 {
                 self.adpcm_b = AdpcmB::default();
             } else if value & 0x80 != 0 {
                 self.stats.adpcm_b_keyons += 1;
+                // ADPCM-B's start address lives in its own registers ($12/$13 = `adpcm_b_regs[2..4]`),
+                // *not* in the low-bank `regs[0][$02..]` (those are SSG registers). Reading the SSG
+                // pair here played every ADPCM-B segment from near the start of the sample ROM.
+                let start = self.adpcm_b_start_addr();
+                if std::env::var_os("KOF98_YM_TRACE").is_some() && self.stats.adpcm_b_keyons <= 8 {
+                    eprintln!(
+                        "[ym] ADPCM-B key-on: start=${start:06x} end=${:06x}",
+                        self.adpcm_b_bound().saturating_sub(1)
+                    );
+                }
                 self.adpcm_b.playing = true;
-                self.adpcm_b.address =
-                    (self.regs[0][0x02] as usize | ((self.regs[0][0x03] as usize) << 8)) << 1;
+                self.adpcm_b.address = start;
                 self.adpcm_b.nibble = false;
                 self.adpcm_b.byte = 0;
                 self.adpcm_b.signal = 0;
@@ -530,8 +544,16 @@ impl Ym2610 {
         }
     }
 
-    fn adpcm_b_end(&self) -> usize {
-        (self.adpcm_b_regs[0x04] as usize | ((self.adpcm_b_regs[0x05] as usize) << 8)) << 1
+    /// The ADPCM-B start address in sample-ROM bytes: the 16-bit register counts 256-byte units.
+    fn adpcm_b_start_addr(&self) -> usize {
+        (self.adpcm_b_regs[0x02] as usize | ((self.adpcm_b_regs[0x03] as usize) << 8))
+            << ADPCM_ADDRESS_SHIFT
+    }
+
+    /// Exclusive bound of the ADPCM-B segment (`(end + 1) << shift`), the point ymfm stops at.
+    fn adpcm_b_bound(&self) -> usize {
+        ((self.adpcm_b_regs[0x04] as usize | ((self.adpcm_b_regs[0x05] as usize) << 8)) + 1)
+            << ADPCM_ADDRESS_SHIFT
     }
 
     // ---------------------------------------------------------------- FM registers
@@ -741,18 +763,20 @@ impl Ym2610 {
     /// One ADPCM-A sample for `ch`, 12-bit signed.
     fn adpcm_a_step(&mut self, ch: usize, rom: &[u8]) -> i32 {
         // Read the channel's limits first: they live in the register file, which `c` would borrow.
-        let end = (self.adpcm_end(ch) + 1) << 1;
+        let end = (self.adpcm_end(ch) + 1) << ADPCM_ADDRESS_SHIFT;
         let c = &mut self.adpcm_a[ch];
         if !c.playing {
             c.signal = 0;
             return 0;
         }
-        if (c.address ^ end) & 0xF_FFFF == 0 {
-            c.playing = false;
-            c.signal = 0;
-            return 0;
-        }
         if !c.nibble {
+            // ymfm checks the end (only the low 20 bits are compared on the YM2610) when it is about
+            // to fetch the first nibble of a byte, so the last byte's low nibble still plays.
+            if (c.address ^ end) & 0xF_FFFF == 0 {
+                c.playing = false;
+                c.signal = 0;
+                return 0;
+            }
             c.byte = rom.get(c.address).copied().unwrap_or(0);
             c.address = c.address.wrapping_add(1);
         }
@@ -774,29 +798,30 @@ impl Ym2610 {
 
     /// One ADPCM-B sample, 16-bit accumulator.
     fn adpcm_b_step(&mut self, rom: &[u8]) -> i32 {
-        let end = self.adpcm_b_end();
+        let bound = self.adpcm_b_bound();
         let repeat = self.adpcm_b_regs[0x00] & 0x10 != 0;
-        let restart =
-            (self.adpcm_b_regs[0x02] as usize | ((self.adpcm_b_regs[0x03] as usize) << 8)) << 1;
+        let restart = self.adpcm_b_start_addr();
         let level = (self.adpcm_b_regs[0x0B] as i32).min(255);
         let b = &mut self.adpcm_b;
         if !b.playing {
             return 0;
         }
-        if b.address >= end + 1 {
-            if repeat {
-                b.address = restart;
-            } else {
-                b.playing = false;
-                // ymfm reports a finished ADPCM-B channel through the ADPCM status port: bit 7 is the
-                // live EOS (mirrored into bit 6), and the driver waits for it before starting the next
-                // segment. Without it the KOF '98 driver polled EOS ~57k times, re-writing $1C and $10
-                // forever and never programming an instrument.
-                self.eos_status |= 0xC0;
-                return 0;
-            }
-        }
         if !b.nibble {
+            // ymfm's `at_end()` is `curaddress == ((end + 1) << shift) - 1`, checked when it is about
+            // to fetch a byte; so stop when the *next* byte to read reaches the bound.
+            if b.address >= bound {
+                if repeat {
+                    b.address = restart;
+                } else {
+                    b.playing = false;
+                    // ymfm reports a finished ADPCM-B channel through the ADPCM status port: bit 7 is
+                    // the live EOS (mirrored into bit 6), and the driver waits for it before starting
+                    // the next segment. Without it the KOF '98 driver polled EOS ~57k times, re-writing
+                    // $1C and $10 forever and never programming an instrument.
+                    self.eos_status |= 0xC0;
+                    return 0;
+                }
+            }
             b.byte = rom.get(b.address).copied().unwrap_or(0);
             b.address = b.address.wrapping_add(1);
         }
@@ -1000,6 +1025,55 @@ mod tests {
         assert!(
             peak(&out) > 100,
             "ADPCM-B should be audible, peak {}",
+            peak(&out)
+        );
+    }
+
+    #[test]
+    fn adpcm_b_start_register_counts_256_byte_units() {
+        // Start register 1 must read the sample ROM from offset 256, not offset 2: ymfm builds the
+        // ADPCM-B engine with address_shift = 8. Decoding with `<< 1` would land at 2 (silence here).
+        let mut ym = Ym2610::new();
+        reg(&mut ym, 0, 0x12, 0x01); // start = 1 -> offset 256
+        reg(&mut ym, 0, 0x13, 0x00);
+        reg(&mut ym, 0, 0x14, 0x40); // end = 0x40 -> bound 0x4100
+        reg(&mut ym, 0, 0x15, 0x00);
+        reg(&mut ym, 0, 0x1B, 0xFF); // level
+        reg(&mut ym, 0, 0x11, 0xC0); // pan L+R
+        reg(&mut ym, 0, 0x10, 0x80); // execute
+
+        let mut rom = vec![0u8; 0x5000];
+        for i in 0x100..0x300 {
+            rom[i] = if i % 2 == 0 { 0x77 } else { 0x11 };
+        }
+        let mut out = Vec::new();
+        ym.render(&rom, 480, &mut out);
+        assert!(
+            peak(&out) > 100,
+            "ADPCM-B must read start<<8, peak {}",
+            peak(&out)
+        );
+    }
+
+    #[test]
+    fn adpcm_a_start_register_counts_256_byte_units() {
+        let mut ym = Ym2610::new();
+        reg(&mut ym, 2, 0x10, 0x01); // start low = 1 -> offset 256
+        reg(&mut ym, 2, 0x18, 0x00);
+        reg(&mut ym, 2, 0x20, 0x40); // end low = 0x40 -> bound 0x4100
+        reg(&mut ym, 2, 0x28, 0x00);
+        reg(&mut ym, 2, 0x08, 0xDF); // pan L+R, instrument level 0x1F
+        reg(&mut ym, 2, 0x00, 0x01); // key on channel 0
+
+        let mut rom = vec![0u8; 0x5000];
+        for i in 0x100..0x300 {
+            rom[i] = if i % 2 == 0 { 0x77 } else { 0x11 };
+        }
+        let mut out = Vec::new();
+        ym.render(&rom, 480, &mut out);
+        assert!(
+            peak(&out) > 1000,
+            "ADPCM-A must read start<<8, peak {}",
             peak(&out)
         );
     }

@@ -36,6 +36,64 @@ pub trait Bus {
     }
 }
 
+/// How many past fetch addresses [`PcHistory`] keeps.
+pub const PC_HISTORY_DEPTH: usize = 8;
+
+/// A short ring of the addresses the CPU fetched from, oldest first when read back.
+///
+/// One PC cannot tell a jump into empty cartridge space from a fetch in the middle of an
+/// instruction; a ring of the last few can. [`Bus::set_cpu_pc`] pushes into it on every fetch, so
+/// [`PcHistory::push`] is a single indexed store (no shuffling), and only [`PcHistory::to_vec`] —
+/// used when a diagnostic actually reports — allocates.
+#[derive(Clone, Copy)]
+pub struct PcHistory {
+    entries: [u32; PC_HISTORY_DEPTH],
+    /// Entries written so far, saturating at [`PC_HISTORY_DEPTH`].
+    len: usize,
+    /// Where the next push lands (the oldest entry once the ring is full).
+    next: usize,
+}
+
+impl PcHistory {
+    pub const fn new() -> Self {
+        Self {
+            entries: [0; PC_HISTORY_DEPTH],
+            len: 0,
+            next: 0,
+        }
+    }
+
+    /// Record the address of the next fetch. Constant time; the oldest entry falls off when full.
+    pub fn push(&mut self, pc: u32) {
+        self.entries[self.next] = pc & 0x00FF_FFFF;
+        self.next = (self.next + 1) % PC_HISTORY_DEPTH;
+        if self.len < PC_HISTORY_DEPTH {
+            self.len += 1;
+        }
+    }
+
+    /// The recorded addresses, oldest first. Allocates, so call it only when reporting.
+    pub fn to_vec(&self) -> Vec<u32> {
+        (0..self.len)
+            .map(|i| self.entries[(self.next + PC_HISTORY_DEPTH - self.len + i) % PC_HISTORY_DEPTH])
+            .collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl Default for PcHistory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Size {
     Byte,
@@ -2365,5 +2423,23 @@ mod tests {
             Err(CpuError::Illegal { opcode, .. }) => assert_eq!(opcode, 0x4AFC),
             other => panic!("expected an illegal-instruction error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn pc_history_keeps_the_last_eight_oldest_first() {
+        let mut h = PcHistory::new();
+        assert!(h.is_empty());
+        for pc in 0..12u32 {
+            h.push(pc);
+        }
+        assert_eq!(h.len(), PC_HISTORY_DEPTH);
+        assert_eq!(
+            h.to_vec(),
+            vec![4, 5, 6, 7, 8, 9, 10, 11],
+            "oldest first, newest last"
+        );
+        // The mask is applied on push, like the `cpu_pc` it mirrors.
+        h.push(0x1FF_2345);
+        assert_eq!(h.to_vec().last().copied(), Some(0x00FF_2345));
     }
 }
