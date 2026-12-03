@@ -114,7 +114,10 @@ audio self-test and says why. Drop an extracted `neogeo.zip` (or `sp-s2.sp1`, `s
   reads a control byte at `A5+$2789`; a follow-up `KOF98_WATCH_CHANGE=10a789 KOF98_WATCH_MASK=03` shows
   its layer-enable low bits are `03` from ~84.7M to ~486M, so the ~frame-625 blank is **not** a
   layer-disable. Watching the buffer (`KOF98_WATCH_CHANGE=10ae70`) shows it is cleared by `$ad2e` and
-  rebuilt by `$0062fc` **every frame**, past 130M — so which sprite entries stop is still open. Work RAM
+  rebuilt by `$0062fc` **every frame**, past 130M — so which sprite entries stop is still open. A PC-page
+  histogram (`KOF98_PC_SAMPLE=<frame>`) shows the CPU is not hung: ~78% of steps sit in `$00a1xx`, the
+  main loop's per-frame busy-wait `TST.B (A5+$2785)` / `BEQ $a142`, i.e. it waits for vblank then uploads
+  sprites. So the black frame is game state, not a stalled CPU. Work RAM
   still never shows a round starting (`10A83A` stays 0), and nothing queues BGM (`$FA1D`/`$FA1E` stay 0,
   `$0799` is never called).
 

@@ -1018,7 +1018,17 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
     let mut since = 0u64;
     const FRAME_CYCLES: u64 = crate::bus::FRAME_CYCLES;
 
+    // `KOF98_PC_SAMPLE=<frame>`: over that one frame, count how often each 256-byte page of the 68k
+    // PC runs. A handful of pages means the CPU is spinning there (a wait); many means real work.
+    let sample_frame = std::env::var("KOF98_PC_SAMPLE")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok());
+    let mut pages = vec![0u64; 0x1_0000];
     for _ in 0..frames {
+        let sampling = sample_frame == Some(board_frame);
+        if sampling {
+            pages.iter_mut().for_each(|c| *c = 0);
+        }
         // Generate audio in ~0.33 ms chunks *while* the 68000 runs, exactly like the presenter's path
         // (`Kof98::tick`). Rendering a whole frame at the end made every register write land on the same
         // sample — a 16.7 ms quantisation that a driver polling ADPCM EOS cannot tolerate.
@@ -1050,6 +1060,9 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
             if let Some(level) = mvs.pending_irq() {
                 cpu.interrupt(&mut mvs, level);
             }
+            if sampling {
+                pages[((cpu.pc >> 8) & 0xFFFF) as usize] += 1;
+            }
             while since - audio_done >= AUDIO_CHUNK {
                 let n = (since - audio_done) / CYCLES_PER_48K;
                 if n == 0 {
@@ -1060,6 +1073,23 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
             }
         }
         since = 0;
+        if sampling {
+            let mut idx: Vec<usize> = (0..pages.len()).filter(|&i| pages[i] > 0).collect();
+            idx.sort_by_key(|&i| std::cmp::Reverse(pages[i]));
+            eprintln!(
+                "[pc-sample] frame {board_frame}: {} distinct 256-byte pages over {} samples; hottest:",
+                idx.len(),
+                pages.iter().sum::<u64>()
+            );
+            for &i in idx.iter().take(12) {
+                eprintln!(
+                    "  ${:06x}..${:06x}: {}",
+                    i * 0x100,
+                    i * 0x100 + 0xFF,
+                    pages[i]
+                );
+            }
+        }
         mvs.raise_vblank();
         if let Some(level) = mvs.pending_irq() {
             cpu.interrupt(&mut mvs, level);
