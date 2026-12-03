@@ -158,6 +158,85 @@ The loop bound was a hang guard, but it also truncated a large catch-up — the 
 the sound board when the 68000 stalls (a `STOP`/wait breaks the tick loop). Raised to 4,000: still a
 guard, no longer a silent shortfall.
 
+## Where the music would come from (mapped, not yet audible)
+
+After the EOS fix the driver advances one segment and stops, so the remaining question is *who starts the
+next one*. Disassembly of the cartridge M1 answers it:
+
+```asm
+0066:  NMI (command). CP $03 -> $0DC9, CP $01 -> $0DBB, else cache + reply.
+0DBB:  command 1 -> LD SP,$FFFC / LD HL,$0E20 / PUSH HL / RETN   (restart at $0E20)
+0DC9:  command 3 -> ... / LD HL,$0FFE / ...                      ($0FFE is a reset: JP $0000)
+0E20:  init: clear state, write YM regs via $26AE/$26C9, reply 1,
+        then build "JP $FFFD" at $FFFD and park there.
+0038:  timer ISR -> JP $194C
+194C:  IN A,($04)/IN A,($06) -> $FD13/$FD14; bit7 (EOS) -> CALL $0799;
+       bit5 -> CALL $0306; then per-channel bits with LD B,$05/$04
+```
+
+So the sequencer is entirely interrupt-driven: `$0038` polls the chip and `$0799` handles a finished
+segment. Measured after the EOS fix: `ADPCM-B key-ons = 1` in a 50-second run and per-second peaks show a
+single hit around 18 s, silence either side. **The next probe belongs inside `$0799`** (does it start the
+next segment?) and inside `$0306`; until that chain is walked, BGM stays silent by construction.
+
+### The command set, decoded
+
+The NMI handler is now fully read, and it is short:
+
+```asm
+007b: IN A,($00)          ; the command byte
+007e: JP Z,$0098          ; none -> return
+0081: CP $03 / JP Z,$0DC9 ; 3 -> $0DC9: reset (LD HL,$0FFE / RETN -> JP $0000)
+0087: LD A,($FDBA)        ; "already initialised" flag
+008e: CP $01 / JP Z,$0DBB ; 1 -> $0DBB: LD SP,$FFFC / LD HL,$0E20 / RETN
+0093: LD (HL),A / OUT ($0C),A / OUT ($00),A / RETN
+                          ; every other command is only cached ($FD25+cmd) and acknowledged
+```
+
+So **only commands 1 and 3 do anything**: 1 starts the program at `$0E20`, 3 resets. The 68k of KOF '98
+sends `1,3,1,3,3,1,3,7` — the 7 is acknowledged and dropped, and that is `$FDBA`-gated the same way on
+hardware, so music is **not** started by a command byte.
+
+### So the music is the timer ISR, and it is an EOS chain
+
+```asm
+0038: DI / JP $194C
+194C: IN A,($04) -> $FD13 ; IN A,($06) -> $FD14 ; then test $FD14 bit by bit:
+      bit7 -> CALL $0799            (ADPCM-B end of segment)
+      bit5 -> CALL $0306  (B=$05)   (ADPCM-A per-channel end)
+      bit4 -> CALL $0306  (B=$04) ... bit0 -> CALL $0306 (B=$00)
+```
+
+`$0799` is the "start the next segment" routine:
+
+```asm
+0799: DI
+079a: LD A,($FA1D) / OR A / JR Z,$07C6    ; a countdown; zero means "nothing queued"
+07a4: DEC A / LD ($FA1D),A / JR Z,$07D5
+07aa: LD HL,($FA1E)                       ; segment pointer
+07ad: LD BC,($204B)                       ; parameters read through the M1 bank window
+07b1: LD DE,$1000 / CALL $26AE            ; YM register $10 (ADPCM-B control)
+07b7: LD E,$80 / CALL $26E5               ; value $80 = execute -> start the next segment
+```
+
+So BGM is a chain of ADPCM-B segments: each EOS calls `$0799`, which writes `$10 = $80` to start the next
+one, using `$FA1E` as the pointer and `$FA1D` as a countdown.
+
+Measured, this chain stops after one link: `ADPCM-B key-ons = 1` in a 50-second run, a single burst of
+audio around 18 s, silence either side. Two candidates, both cheap to settle next:
+
+1. **`$FA1D` / `$FA1E` are never re-armed** — the routine that *starts* a song (writing the pointer and the
+   countdown) is not reached, so only the first segment ever plays and `$0799` then takes the `JR Z,$07C6`
+   path. Probe: dump `$FA1D`/`$FA1E` over time.
+2. **`$0306` (ADPCM-A per-channel end) is never exercised** — we only ever see the ADPCM-B bit (7) set, so
+   the ADPCM-A half of the chain is untested; if the drum track is ADPCM-A, it ends once and stops.
+
+One concrete code difference found while checking: ymfm stops a segment at
+`(curaddress == ((end + 1) << address_shift()) - 1)` with `address_shift()` derived from the register
+`dram_8bit`/`rom_ram` bits, while this model hard-codes `<< 1` and compares with `>=`. The end value is
+the same for shift 1, but a set `dram_8bit` bit would make the addresses disagree — worth confirming
+against the driver's `$10` writes.
+
 ## What is still open
 
 - The mix is audible but **has not been listened to**; whether a full BGM sequence plays, or only the
