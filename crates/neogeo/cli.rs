@@ -2043,6 +2043,16 @@ fn execute(cpu: &mut M68k, mvs: &mut Mvs, limit: u64, input: Option<&InputScript
     const FRAME_CYCLES: u64 = 202_780;
     // KOF98_TRACE=1: print the first PC of each new 256-instruction block, to see the boot path.
     let trace = std::env::var("KOF98_TRACE").is_ok();
+    // KOF98_DBG_PC=<hex>: when the next-fetch PC equals it, print registers + the on-stack return
+    // address a few times, to see who calls a stalled loop and with what registers.
+    let dbg_pc: Option<u32> = std::env::var("KOF98_DBG_PC").ok().and_then(|s| {
+        u32::from_str_radix(
+            s.trim().trim_start_matches("0x").trim_start_matches('$'),
+            16,
+        )
+        .ok()
+    });
+    let mut dbg_left = 6u32;
     // A ring of the last PCs: when the program first reaches the watchdog loop, dumping it shows
     // the branch that led there. Cheaper and far more useful than guessing what is missing.
     let mut ring: std::collections::VecDeque<u32> = std::collections::VecDeque::with_capacity(96);
@@ -2083,6 +2093,25 @@ fn execute(cpu: &mut M68k, mvs: &mut Mvs, limit: u64, input: Option<&InputScript
         match cpu.step(mvs) {
             Ok(cycles) => {
                 executed += 1;
+                if let Some(db) = dbg_pc {
+                    if cpu.pc == db && dbg_left > 0 {
+                        dbg_left -= 1;
+                        let sp = cpu.a[7];
+                        let ra = if (0x100000..0x200000).contains(&sp) {
+                            let m = crate::bus::WORK_RAM_SIZE - 1;
+                            let i = (sp - 0x100000) as usize;
+                            let r = &mvs.work_ram;
+                            let b = |k: usize| r[(i + k) & m] as u32;
+                            (b(0) << 24) | (b(1) << 16) | (b(2) << 8) | b(3)
+                        } else {
+                            0
+                        };
+                        eprintln!(
+                            "  [dbg] pc={:#08x} sr={:#06x} D={:08x?} A={:08x?} SP={:#08x} ret={:#08x}",
+                            cpu.pc, cpu.sr, cpu.d, cpu.a, sp, ra
+                        );
+                    }
+                }
                 let step = cycles.max(4) as u64;
                 cycles_since_irq += step;
                 // The calendar and the watchdog count 68k cycles, so the board has to see them.
