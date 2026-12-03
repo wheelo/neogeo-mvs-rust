@@ -71,6 +71,8 @@ Dates are the day the change landed in this tree. This project ships **no game d
   `KOF98_WATCH_CHANGE=10a789 KOF98_WATCH_MASK=03` then showed the layer-enable bits stay `03` from ~84.7M to
   ~486M, so the blank is **not** a layer-disable. `KOF98_PC_SAMPLE=<frame>` then shows the CPU is not hung
   (~78% of steps are the per-frame vblank busy-wait at `$a142`), so the black frame is game state.
+  `KOF98_SNAP_AT=<frame>` (+ `KOF98_SNAP_PATH`) dumps key state / all of work RAM at a frame for the
+  baseline diff; at 550/600/700/900 the mode bytes are identical and every sprite x-control is parked.
 - **`1` info panel** (semi-transparent, above the Metal layer): FPS, drawable size, filter, run speed,
   frame count and the hotkey list. `KOF98_HUD=1` starts it visible.
 - `KOF98_SHOT_UI=<png>`: write the window's **view tree** (so the panel is included) to a PNG at

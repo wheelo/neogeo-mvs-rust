@@ -1024,6 +1024,12 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok());
     let mut pages = vec![0u64; 0x1_0000];
+    // `KOF98_SNAP_AT=<frame>` dumps key state (and, with `KOF98_SNAP_PATH`, all of work RAM) at that
+    // frame — the baseline for comparing a good frame with the black one.
+    let snap_frame = std::env::var("KOF98_SNAP_AT")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok());
+    let snap_path = std::env::var("KOF98_SNAP_PATH").ok();
     for _ in 0..frames {
         let sampling = sample_frame == Some(board_frame);
         if sampling {
@@ -1073,6 +1079,34 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
             }
         }
         since = 0;
+        if snap_frame == Some(board_frame) {
+            // A5 is $108000 here, so A5+x lives at work-RAM index 0x8000+x.
+            let r = |x: usize| mvs.work_ram[(0x8000 + x) & 0xFFFF];
+            let w = u16::from_be_bytes([r(0x278e), r(0x278f)]);
+            eprintln!(
+                "[snap] frame {board_frame}: 2785={:02x} 2786={:02x} 2787={:02x} 2788={:02x} 278e={w:04x} 8000={:02x} 8004={:02x} 8008={:02x} 3070={:04x} 3074={:04x}",
+                r(0x2785), r(0x2786), r(0x2787), r(0x2788),
+                r(0x8000), r(0x8004), r(0x8008),
+                u16::from_be_bytes([r(0x3070), r(0x3071)]),
+                u16::from_be_bytes([r(0x3074), r(0x3075)]),
+            );
+            let nz = |a: usize, b: usize| mvs.vram[a..b].iter().filter(|&&v| v != 0).count();
+            eprintln!(
+                "[snap] vram non-zero: scb1={} scb2={} scb3={} fix={} spry={}",
+                nz(0, 0x2000),
+                nz(0x2000, 0x4000),
+                nz(0x4000, 0x6000),
+                nz(0x8000, 0x8800),
+                nz(0x8200, 0x8700)
+            );
+            if let Some(p) = &snap_path {
+                std::fs::write(p, &mvs.work_ram).ok();
+                eprintln!(
+                    "[snap] wrote {} bytes of work RAM to {p}",
+                    mvs.work_ram.len()
+                );
+            }
+        }
         if sampling {
             let mut idx: Vec<usize> = (0..pages.len()).filter(|&i| pages[i] > 0).collect();
             idx.sort_by_key(|&i| std::cmp::Reverse(pages[i]));

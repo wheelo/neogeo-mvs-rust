@@ -117,9 +117,12 @@ audio self-test and says why. Drop an extracted `neogeo.zip` (or `sp-s2.sp1`, `s
   rebuilt by `$0062fc` **every frame**, past 130M — so which sprite entries stop is still open. A PC-page
   histogram (`KOF98_PC_SAMPLE=<frame>`) shows the CPU is not hung: ~78% of steps sit in `$00a1xx`, the
   main loop's per-frame busy-wait `TST.B (A5+$2785)` / `BEQ $a142`, i.e. it waits for vblank then uploads
-  sprites. So the black frame is game state, not a stalled CPU. Work RAM
-  still never shows a round starting (`10A83A` stays 0), and nothing queues BGM (`$FA1D`/`$FA1E` stay 0,
-  `$0799` is never called).
+  sprites. So the black frame is game state, not a stalled CPU. Snapshots (`KOF98_SNAP_AT=<frame>`,
+  optional `KOF98_SNAP_PATH`) show the mode bytes `A5+$2785..$2788` identical at 550/600/700/900 while
+  every sprite x-control is parked (`$be00`); diffing frame 550 vs 700 changes only ~485 bytes of
+  animation scratch, no state flag. On the M1 side, the "start an ADPCM-B segment" routine at
+  `$0745–$0798` (writes YM `$12–$15`, fills `$FA1D`/`$FA1E` from an IX descriptor) is never entered, so
+  nothing queues a song. Work RAM still never shows a round starting (`10A83A` stays 0).
 
 ## Docker (board only)
 
