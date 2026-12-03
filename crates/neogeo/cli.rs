@@ -1749,7 +1749,21 @@ fn render_frame_png(
     if pal.iter().filter(|&&w| w != 0).count() < 16 {
         pal = ctx_preview_palette();
     }
-    let frame = lspc.render(&mvs.vram, &pal, fix_rom, &set.sprites);
+    let mut frame = lspc.render(&mvs.vram, &pal, fix_rom, &set.sprites);
+    // Debug: `KOF98_RENDER_GAIN=<n>` brightens the picture so a dark in-game screen (e.g. the
+    // character select that is mostly near-black) becomes readable in a saved PNG.
+    if let Some(g) = std::env::var("KOF98_RENDER_GAIN")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+    {
+        if g > 1 {
+            for px in frame.rgba.chunks_exact_mut(4) {
+                for c in 0..3 {
+                    px[c] = ((px[c] as u32 * g).min(255)) as u8;
+                }
+            }
+        }
+    }
     std::fs::write(path, Png::encode(frame.width, frame.height, &frame.rgba))
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
