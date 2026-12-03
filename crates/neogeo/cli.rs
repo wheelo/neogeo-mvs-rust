@@ -1030,6 +1030,10 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok());
     let snap_path = std::env::var("KOF98_SNAP_PATH").ok();
+    // `KOF98_STATE_EVERY=<n>`: print the compact state + BGM pointers every n frames.
+    let state_every = std::env::var("KOF98_STATE_EVERY")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok());
     for _ in 0..frames {
         let sampling = sample_frame == Some(board_frame);
         if sampling {
@@ -1079,6 +1083,22 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
             }
         }
         since = 0;
+        if let Some(n) = state_every {
+            if n > 0 && board_frame % n == 0 {
+                let r = |x: usize| mvs.work_ram[(0x8000 + x) & 0xFFFF];
+                let f89 =
+                    u16::from_le_bytes([mvs.sound.ram_byte(0xFD89), mvs.sound.ram_byte(0xFD8A)]);
+                eprintln!(
+                    "[state] f{board_frame}: inmatch(2786)={:02x} layers(2788)={:02x} portraits(283e)={:02x} timer(283a)={:02x} stage(278e)={:04x} bgmptr($FD89)={f89:04x} song($FA1D)={:02x} credits($D00034)={:02x} locked={} coin={}",
+                    r(0x2786), r(0x2788), r(0x283e), r(0x283a),
+                    u16::from_be_bytes([r(0x278e), r(0x278f)]),
+                    mvs.sound.ram_byte(0xFA1D),
+                    mvs.backup[0x34],
+                    mvs.backup_locked,
+                    mvs.pads1.coin,
+                );
+            }
+        }
         if snap_frame == Some(board_frame) {
             // A5 is $108000 here, so A5+x lives at work-RAM index 0x8000+x.
             let r = |x: usize| mvs.work_ram[(0x8000 + x) & 0xFFFF];
@@ -1257,11 +1277,17 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
         // $FD25 in sound RAM, so this is the only way to name a command's handler.
         // The BGM chain: $0799 starts the next ADPCM-B segment while $FA1D is non-zero, using the pointer
         // in $FA1E. Zero writes means nothing re-armed the music.
-        // The XM/cheat table for KOF '97 documents `audiocpu.pb@FDE0` as the "No Background Music" byte,
-        // i.e. $FDE0 gates BGM in sound RAM. Dump it with the work-RAM addresses the same table names
-        // (player 1 mode/characters, energy, the MVS/AES bit) for a real-hardware cross-check.
+        // The MAME cheat files (zengfr/romhack, kof97.xml/kof98.xml) name the "No Background Music"
+        // byte: KOF '97 uses $FDE0, **KOF '98 uses $FD89** (a 16-bit channel pointer). Dump both regions
+        // plus the work-RAM state the same tables name (see docs/REFERENCE-RAM-MAP.md).
         println!(
-            "  sound RAM $FDDE..$FDF0: {:02x?}",
+            "  sound RAM $FD80..$FD98 (KOF98 BGM ptr $FD89): {:02x?}",
+            (0..0x18)
+                .map(|i| mvs.sound.ram_byte(0xFD80 + i))
+                .collect::<Vec<u8>>()
+        );
+        println!(
+            "  sound RAM $FDDE..$FDF0 (KOF97 BGM byte $FDE0): {:02x?}",
             (0..0x12)
                 .map(|i| mvs.sound.ram_byte(0xFDDE + i))
                 .collect::<Vec<u8>>()

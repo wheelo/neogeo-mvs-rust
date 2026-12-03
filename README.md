@@ -123,6 +123,9 @@ audio self-test and says why. Drop an extracted `neogeo.zip` (or `sp-s2.sp1`, `s
   animation scratch, no state flag. On the M1 side, the "start an ADPCM-B segment" routine at
   `$0745–$0798` (writes YM `$12–$15`, fills `$FA1D`/`$FA1E` from an IX descriptor) is never entered, so
   nothing queues a song. Work RAM still never shows a round starting (`10A83A` stays 0).
+  `docs/REFERENCE-RAM-MAP.md` records the address map extracted from zengfr/romhack's MAME cheat files;
+  it shows the game loops **attract** (`$10A786` in-match stays 0 through 6000 frames even after
+  scripted coin+start), so the black stretches are attract and BGM never queues without a match.
 
 ## Docker (board only)
 
