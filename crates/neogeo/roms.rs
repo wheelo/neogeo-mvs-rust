@@ -75,80 +75,109 @@ pub enum Game {
 }
 
 impl Game {
+    /// Every cartridge this build knows. **Adding a game is a row here** plus a variant in `Game`;
+    /// nothing else in the loader is game-specific.
+    pub const ALL: [Game; 2] = [Game::Kof98, Game::Kof97];
+
+    fn spec(self) -> &'static Spec {
+        &CARTRIDGES[self as usize]
+    }
     pub fn name(self) -> &'static str {
-        match self {
-            Game::Kof98 => "KOF '98",
-            Game::Kof97 => "KOF '97",
-        }
+        self.spec().name
     }
     pub fn sizes(self) -> Sizes {
-        match self {
-            Game::Kof98 => Sizes {
-                program: 5 * 1024 * 1024,
-                sound_program: 256 * 1024,
-                fix: 128 * 1024,
-                samples: 16 * 1024 * 1024,
-                sprites: 64 * 1024 * 1024,
-            },
-            Game::Kof97 => Sizes {
-                program: 5 * 1024 * 1024,
-                sound_program: 128 * 1024,
-                fix: 128 * 1024,
-                samples: 12 * 1024 * 1024,
-                sprites: 40 * 1024 * 1024,
-            },
-        }
+        self.spec().sizes
     }
     /// MAME file names for the program halves, in order.
     pub fn program_parts(self) -> [(&'static str, usize); 2] {
-        match self {
-            Game::Kof98 => [("242-p1.p1", 1024 * 1024), ("242-p2.sp2", 4 * 1024 * 1024)],
-            Game::Kof97 => [("232-p1.p1", 1024 * 1024), ("232-p2.sp2", 4 * 1024 * 1024)],
-        }
+        self.spec().program
     }
     pub fn sound_part(self) -> &'static str {
-        match self {
-            Game::Kof98 => "242-m1.m1",
-            Game::Kof97 => "232-m1.m1",
-        }
+        self.spec().sound
     }
     pub fn fix_part(self) -> &'static str {
-        match self {
-            Game::Kof98 => "242-s1.s1",
-            Game::Kof97 => "232-s1.s1",
-        }
+        self.spec().fix
     }
     /// (file name, size) for each ADPCM bank.
     pub fn sample_parts(self) -> Vec<(&'static str, usize)> {
-        match self {
-            Game::Kof98 => (1..=4)
-                .map(|i| (format!("242-v{i}.v{i}"), 4 * 1024 * 1024))
-                .map(|(n, s)| (Box::leak(n.into_boxed_str()) as &'static str, s))
-                .collect(),
-            Game::Kof97 => (1..=3)
-                .map(|i| (format!("232-v{i}.v{i}"), 4 * 1024 * 1024))
-                .map(|(n, s)| (Box::leak(n.into_boxed_str()) as &'static str, s))
-                .collect(),
-        }
+        self.spec().samples.to_vec()
     }
     pub fn sprite_parts(self) -> Vec<(&'static str, usize)> {
-        match self {
-            Game::Kof98 => (1..=8)
-                .map(|i| (format!("242-c{i}.c{i}"), 8 * 1024 * 1024))
-                .map(|(n, s)| (Box::leak(n.into_boxed_str()) as &'static str, s))
-                .collect(),
-            // KOF '97's last two sprite banks are half-sized in the reference set.
-            Game::Kof97 => vec![
-                ("232-c1.c1", 8 * 1024 * 1024),
-                ("232-c2.c2", 8 * 1024 * 1024),
-                ("232-c3.c3", 8 * 1024 * 1024),
-                ("232-c4.c4", 8 * 1024 * 1024),
-                ("232-c5.c5", 4 * 1024 * 1024),
-                ("232-c6.c6", 4 * 1024 * 1024),
-            ],
-        }
+        self.spec().sprites.to_vec()
     }
 }
+
+/// One cartridge, as data. The loader reads only this; a new Arcade Archives title is a new row.
+pub struct Spec {
+    pub name: &'static str,
+    pub sizes: Sizes,
+    pub program: [(&'static str, usize); 2],
+    pub sound: &'static str,
+    pub fix: &'static str,
+    pub samples: &'static [(&'static str, usize)],
+    pub sprites: &'static [(&'static str, usize)],
+}
+
+const MIB4: usize = 4 * 1024 * 1024;
+const MIB8: usize = 8 * 1024 * 1024;
+
+/// Indexed by `Game as usize`, so keep the two lists in the same order.
+pub const CARTRIDGES: &[Spec] = &[
+    // KOF '98: 256 KiB sound program, 16 MiB samples, 64 MiB sprites, `242-*` names.
+    Spec {
+        name: "KOF '98",
+        sizes: Sizes {
+            program: 5 * 1024 * 1024,
+            sound_program: 256 * 1024,
+            fix: 128 * 1024,
+            samples: 16 * 1024 * 1024,
+            sprites: 64 * 1024 * 1024,
+        },
+        program: [("242-p1.p1", 1024 * 1024), ("242-p2.sp2", MIB4)],
+        sound: "242-m1.m1",
+        fix: "242-s1.s1",
+        samples: &[
+            ("242-v1.v1", MIB4),
+            ("242-v2.v2", MIB4),
+            ("242-v3.v3", MIB4),
+            ("242-v4.v4", MIB4),
+        ],
+        sprites: &[
+            ("242-c1.c1", MIB8),
+            ("242-c2.c2", MIB8),
+            ("242-c3.c3", MIB8),
+            ("242-c4.c4", MIB8),
+            ("242-c5.c5", MIB8),
+            ("242-c6.c6", MIB8),
+            ("242-c7.c7", MIB8),
+            ("242-c8.c8", MIB8),
+        ],
+    },
+    // KOF '97: 128 KiB sound program, 12 MiB samples, 40 MiB sprites, `232-*` names, and its last
+    // two sprite banks are half-sized in the reference set.
+    Spec {
+        name: "KOF '97",
+        sizes: Sizes {
+            program: 5 * 1024 * 1024,
+            sound_program: 128 * 1024,
+            fix: 128 * 1024,
+            samples: 12 * 1024 * 1024,
+            sprites: 40 * 1024 * 1024,
+        },
+        program: [("232-p1.p1", 1024 * 1024), ("232-p2.sp2", MIB4)],
+        sound: "232-m1.m1",
+        fix: "232-s1.s1",
+        samples: &[("232-v1.v1", MIB4), ("232-v2.v2", MIB4), ("232-v3.v3", MIB4)],
+        sprites: &[
+            ("232-c1.c1", MIB8),
+            ("232-c2.c2", MIB8),
+            ("232-c3.c3", MIB8),
+            ("232-c4.c4", MIB8),
+            ("232-c5.c5", MIB4),
+            ("232-c6.c6", MIB4),
+        ],
+    },
+];
 
 /// The program ROM is `P1` (fixed) followed by `P2` (banked): a `P2`-relative address becomes a
 /// file offset by adding `P1`'s size. It is 1 MiB on KOF '97 and 2 MiB on the KOF '98 set this

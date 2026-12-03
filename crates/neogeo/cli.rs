@@ -1013,6 +1013,12 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
     const FRAME_CYCLES: u64 = crate::bus::FRAME_CYCLES;
 
     for _ in 0..frames {
+        // Generate audio in ~0.33 ms chunks *while* the 68000 runs, exactly like the presenter's path
+        // (`Kof98::tick`). Rendering a whole frame at the end made every register write land on the same
+        // sample — a 16.7 ms quantisation that a driver polling ADPCM EOS cannot tolerate.
+        let mut audio_done = 0u64;
+        const AUDIO_CHUNK: u64 = 4_000; // 68k clocks
+        const CYCLES_PER_48K: u64 = 250; // 12 MHz / 48 kHz
         while since < FRAME_CYCLES {
             let cycles = cpu.step(&mut mvs).map_err(|e| format!("{e}"))?;
             let step = cycles.max(4) as u64;
@@ -1026,6 +1032,14 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
             mvs.tick_irq();
             if let Some(level) = mvs.pending_irq() {
                 cpu.interrupt(&mut mvs, level);
+            }
+            while since - audio_done >= AUDIO_CHUNK {
+                let n = (since - audio_done) / CYCLES_PER_48K;
+                if n == 0 {
+                    break;
+                }
+                pcm.extend_from_slice(&mvs.render_audio(&set, n as usize));
+                audio_done += n * CYCLES_PER_48K;
             }
         }
         since = 0;
