@@ -76,6 +76,9 @@ Dates are the day the change landed in this tree. This project ships **no game d
   Rendering with `run --input <script> --shot f.png` then shows the **CONTROLS**, **ADVANCED** and
   **EXTRA** tutorial screens after a scripted coin+start, so the core renders and advances correctly and
   the earlier "black frame / stops submitting sprites" reading was a misdiagnosis (no match had started).
+  Confirmed with `run --shot`: frame ~600 is the **INSERT COIN** title (black background); `coin` sets
+  `$D00034=1`, `start` consumes it and transitions, but reaching a match still needs the exact menu
+  sequence. `KOF98_POKE=<addr>:<val>[,...]` is a debug cheat writer (ignores the backup lock) for this.
 - **`1` info panel** (semi-transparent, above the Metal layer): FPS, drawable size, filter, run speed,
   frame count and the hotkey list. `KOF98_HUD=1` starts it visible.
 - `KOF98_SHOT_UI=<png>`: write the window's **view tree** (so the panel is included) to a PNG at

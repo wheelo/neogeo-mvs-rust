@@ -1034,7 +1034,31 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
     let state_every = std::env::var("KOF98_STATE_EVERY")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok());
+    // `KOF98_POKE=<addr>:<val>[,...]` (hex): per-frame debug writes, like the MAME cheat files.
+    let pokes: Vec<(u32, u8)> = std::env::var("KOF98_POKE")
+        .ok()
+        .map(|s| {
+            s.split(',')
+                .filter_map(|p| {
+                    let mut it = p.split(':');
+                    let a = it.next()?;
+                    let v = it.next()?;
+                    let parse = |x: &str| {
+                        u32::from_str_radix(
+                            x.trim().trim_start_matches("0x").trim_start_matches('$'),
+                            16,
+                        )
+                        .ok()
+                    };
+                    Some((parse(a)?, parse(v)? as u8))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     for _ in 0..frames {
+        for &(a, v) in &pokes {
+            mvs.debug_poke(a, v);
+        }
         let sampling = sample_frame == Some(board_frame);
         if sampling {
             pages.iter_mut().for_each(|c| *c = 0);

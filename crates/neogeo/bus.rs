@@ -842,6 +842,21 @@ impl Mvs {
 
     /// `KOF98_WATCH_CHANGE=<hex>`: log every change of this work-RAM **byte** (old -> new) with the
     /// writing PC and cycle, capped. Answers "who turns the sprite layer off, and does it come on".
+    /// Debug poke: write one byte to work RAM or backup RAM, ignoring the backup lock. Used by
+    /// `KOF98_POKE=<addr>:<val>[,...]` to reproduce the RAM values the MAME cheat files set (e.g.
+    /// credits at `$D00034`) while we drive the menus.
+    pub fn debug_poke(&mut self, addr: u32, val: u8) {
+        let addr = addr & 0x00FF_FFFF;
+        if (0x100000..=0x1FFFFF).contains(&addr) {
+            let i = (addr - 0x100000) as usize & (WORK_RAM_SIZE - 1);
+            self.work_ram[i] = val;
+        } else if (0xD00000..=0xDFFFFF).contains(&addr) {
+            self.backup[(addr - 0xD00000) as usize] = val;
+        } else {
+            self.write8(addr, val);
+        }
+    }
+
     fn watch_change_byte(&mut self, i: usize, value: u8) {
         let Some(w) = self.watch_change else { return };
         let wi = (w.wrapping_sub(0x100000) as usize) & (WORK_RAM_SIZE - 1);
