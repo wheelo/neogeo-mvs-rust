@@ -10,7 +10,7 @@
 //!   draws a fullscreen triangle whose fragment shader implements the same four filters as
 //!   [`crate::upscale`] (nearest, bilinear, Lanczos-3, directional) in linear light. The GPU path
 //!   is what holds 4K at 120 Hz; the CPU path stays behind as the reference the shaders are
-//!   compared with by `neogeo-mvs compare` and `selftest`.
+//!   compared with by `portable-kof98 compare` and `selftest`.
 //!
 //! Everything is plain `extern "C"`: no headers to generate, no Rust types crossing the boundary.
 
@@ -153,6 +153,16 @@ impl Kof98 {
             Ok(set) => set,
             Err(first) => RomSet::load_game(&dir, other).map_err(|_| first).ok()?,
         };
+        // Diagnostics: `KOF98_DUMP_PROGRAM=<path>` writes the *decrypted* program, which is what the
+        // 68k actually executes. The file on disk is ciphertext for KOF '98, so a disassembly of
+        // `p1.bin` shows zeros — this dump is what `scripts/dis68k.py` needs.
+        if let Ok(path) = std::env::var("KOF98_DUMP_PROGRAM") {
+            if !path.is_empty() {
+                if std::fs::write(&path, &set.program).is_ok() {
+                    log_line(&format!("wrote the decrypted program to {path}"));
+                }
+            }
+        }
         let mut mvs = Mvs::from_set(&set);
         let mut cpu = M68k::new();
         cpu.reset(&mut mvs);
@@ -374,7 +384,7 @@ impl Kof98 {
     /// A screen built from the cartridge's own graphics: the fix layer across the top and a band
     /// of sprite tiles below, in the cart's real palette banks. It exists so that a build without a
     /// system ROM still shows that the video pipeline works end to end, instead of a black window.
-    /// Build a context from an already-loaded set (used by `neogeo-mvs preview` and by tools).
+    /// Build a context from an already-loaded set (used by `portable-kof98 preview` and by tools).
     pub fn from_set(set: RomSet) -> Self {
         let mut mvs = Mvs::from_set(&set);
         let mut cpu = M68k::new();
@@ -436,7 +446,7 @@ impl Kof98 {
         &self.set.sprites
     }
 
-    /// The fallback screen, public so `neogeo-mvs preview` can render exactly what the apps
+    /// The fallback screen, public so `portable-kof98 preview` can render exactly what the apps
     /// show when the board is idle.
     pub fn cart_art_screen(&self) -> crate::Frame {
         let mut frame = crate::Frame::new(SCREEN_W, SCREEN_H);
