@@ -73,6 +73,9 @@ Dates are the day the change landed in this tree. This project ships **no game d
   (~78% of steps are the per-frame vblank busy-wait at `$a142`), so the black frame is game state.
   `KOF98_SNAP_AT=<frame>` (+ `KOF98_SNAP_PATH`) dumps key state / all of work RAM at a frame for the
   baseline diff; at 550/600/700/900 the mode bytes are identical and every sprite x-control is parked.
+  Rendering with `run --input <script> --shot f.png` then shows the **CONTROLS**, **ADVANCED** and
+  **EXTRA** tutorial screens after a scripted coin+start, so the core renders and advances correctly and
+  the earlier "black frame / stops submitting sprites" reading was a misdiagnosis (no match had started).
 - **`1` info panel** (semi-transparent, above the Metal layer): FPS, drawable size, filter, run speed,
   frame count and the hotkey list. `KOF98_HUD=1` starts it visible.
 - `KOF98_SHOT_UI=<png>`: write the window's **view tree** (so the panel is included) to a PNG at

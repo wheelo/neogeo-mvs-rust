@@ -117,7 +117,10 @@ audio self-test and says why. Drop an extracted `neogeo.zip` (or `sp-s2.sp1`, `s
   rebuilt by `$0062fc` **every frame**, past 130M — so which sprite entries stop is still open. A PC-page
   histogram (`KOF98_PC_SAMPLE=<frame>`) shows the CPU is not hung: ~78% of steps sit in `$00a1xx`, the
   main loop's per-frame busy-wait `TST.B (A5+$2785)` / `BEQ $a142`, i.e. it waits for vblank then uploads
-  sprites. So the black frame is game state, not a stalled CPU. Snapshots (`KOF98_SNAP_AT=<frame>`,
+  sprites. So the black frame is game state, not a stalled CPU. Rendering actual frames (`run --input
+  <script> --shot f.png`) proves the core is correct: a scripted coin+start produces the **CONTROLS**
+  screen, then the **ADVANCED** and **EXTRA** tutorials — real KOF '98 screens. The "black frame" was an
+  attract/transition misdiagnosis; entering a match needs full menu navigation. Snapshots (`KOF98_SNAP_AT=<frame>,
   optional `KOF98_SNAP_PATH`) show the mode bytes `A5+$2785..$2788` identical at 550/600/700/900 while
   every sprite x-control is parked (`$be00`); diffing frame 550 vs 700 changes only ~485 bytes of
   animation scratch, no state flag. On the M1 side, the "start an ADPCM-B segment" routine at
