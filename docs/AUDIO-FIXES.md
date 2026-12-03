@@ -237,6 +237,24 @@ One concrete code difference found while checking: ymfm stops a segment at
 the same for shift 1, but a set `dram_8bit` bit would make the addresses disagree — worth confirming
 against the driver's `$10` writes.
 
+### Measured: nothing ever queues a song
+
+Probes added for the chain state, on a 3000-frame (50 s) coin + start + plus run:
+
+```
+BGM chain: $0799=false  $FA1D writes=13 value=0x00  $FA1E writes=16 value=0x0000  $FDBA=0x00
+ADPCM-B key-ons = 1, audio peak 6,144, non-zero samples 75,146 / 9,666,000
+```
+
+So `$0799` — the routine that starts the next segment — **is never called at all**, and the two halves of
+the music state (`$FA1D` countdown, `$FA1E` pointer) end at zero after only 13/16 writes. Nothing queues a
+song, so there is nothing for the EOS chain to continue.
+
+That rules out both earlier candidates and leaves one place to look: the code that *fills* `$FA1D`/`$FA1E`
+(a "play song N" entry). It is not in the command NMI (only 1 and 3 act), not in `$0E20`'s init, and not in
+the part of `$194C` read so far — so it is either in the rest of the timer ISR (after `$19A5`) or reached
+from a cartridge-side write this model does not perform yet.
+
 ## What is still open
 
 - The mix is audible but **has not been listened to**; whether a full BGM sequence plays, or only the

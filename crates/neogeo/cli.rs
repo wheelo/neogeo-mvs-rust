@@ -1,10 +1,10 @@
 //! The command line: verify a ROM set, render the cartridge's tiles at 4K, or run the board.
 //!
 //! ```text
-//! neogeo-mvs verify <roms>                     describe the set and check its sizes
-//! neogeo-mvs tiles  <roms> --out sheet.png     a 4K sheet of the cartridge's sprite tiles
-//! neogeo-mvs frame  <roms> --out frame.png     the board's picture after N instructions
-//! neogeo-mvs run    <roms> [--instructions N]  execute the 68000 and report what happens
+//! portable-kof98 verify <roms>                     describe the set and check its sizes
+//! portable-kof98 tiles  <roms> --out sheet.png     a 4K sheet of the cartridge's sprite tiles
+//! portable-kof98 frame  <roms> --out frame.png     the board's picture after N instructions
+//! portable-kof98 run    <roms> [--instructions N]  execute the 68000 and report what happens
 //! ```
 //!
 //! Every command prints what it did; nothing pretends to work that does not.
@@ -63,19 +63,19 @@ fn usage() {
         "kof98-rust — a Neo Geo cartridge, rebuilt in Rust\n\
          \n\
          usage:\n\
-         \x20 neogeo-mvs verify <roms-dir>\n\
-         \x20 neogeo-mvs tiles  <roms-dir> --out sheet.png [--sprites] [--filter lanczos3] [--width 3840 --height 2160]\n\
-         \x20 neogeo-mvs frame  <roms-dir> --out frame.png [--instructions 20000000] [--filter lanczos3]
-         \x20 neogeo-mvs compare <roms-dir> --out compare.png [--filter lanczos3] [--tiles 256]
-         \x20 neogeo-mvs bench  <roms-dir> [--frames 60] [--threads N] [--width 3840 --height 2160]
-         \x20 neogeo-mvs selftest <roms-dir> [--report DIR] [--require-4k120]
+         \x20 portable-kof98 verify <roms-dir>\n\
+         \x20 portable-kof98 tiles  <roms-dir> --out sheet.png [--sprites] [--filter lanczos3] [--width 3840 --height 2160]\n\
+         \x20 portable-kof98 frame  <roms-dir> --out frame.png [--instructions 20000000] [--filter lanczos3]
+         \x20 portable-kof98 compare <roms-dir> --out compare.png [--filter lanczos3] [--tiles 256]
+         \x20 portable-kof98 bench  <roms-dir> [--frames 60] [--threads N] [--width 3840 --height 2160]
+         \x20 portable-kof98 selftest <roms-dir> [--report DIR] [--require-4k120]
          \x20                        audio + 4K correctness; --require-4k120 also gates the frame budget\n\
-         \x20 neogeo-mvs run    <roms-dir> [--instructions 20000000] [--input script.txt]\n\
-         \x20 neogeo-mvs audio  <roms-dir> --bios DIR --frames 600 --wav game.wav\n\
+         \x20 portable-kof98 run    <roms-dir> [--instructions 20000000] [--input script.txt]\n\
+         \x20 portable-kof98 audio  <roms-dir> --bios DIR --frames 600 --wav game.wav\n\
          \x20                        the board's real YM2610 output (SSG + FM + ADPCM-A/B)\n\
-         \x20 neogeo-mvs hd-atlas <roms-dir> --out hd.hdat [--scale 4] [--sprites]\n\
-         \x20 neogeo-mvs hd-sheet <roms-dir> --atlas hd.hdat --out compare.png [--tiles 32]\n\
-         \x20 neogeo-mvs hd-check <roms-dir> --bios DIR --atlas hd.hdat [--frames N] [--stride N]\n\
+         \x20 portable-kof98 hd-atlas <roms-dir> --out hd.hdat [--scale 4] [--sprites]\n\
+         \x20 portable-kof98 hd-sheet <roms-dir> --atlas hd.hdat --out compare.png [--tiles 32]\n\
+         \x20 portable-kof98 hd-check <roms-dir> --bios DIR --atlas hd.hdat [--frames N] [--stride N]\n\
          \x20                        [--input script.txt] [--out report.md|worst-frame.png]\n\
          \n\
          <roms-dir> holds either the MAME kof98 set (242-p1.p1, ...) or the Arcade Archives repack\n\
@@ -164,6 +164,10 @@ fn flags(args: &[String]) -> Result<(PathBuf, Options), String> {
                 opts.bios = Some(PathBuf::from(args.get(i).ok_or("--bios needs a path")?));
             }
             "--require-4k120" => opts.require_4k120 = true,
+            // A regression gate for the sound board: fail when a run that should make noise makes none.
+            // This is the cheap half of the reference project's audio-check; the per-second RMS gate can
+            // follow once BGM is continuous.
+            "--require-audio" => opts.require_audio = true,
             "--report" => {
                 i += 1;
                 opts.report_dir = Some(PathBuf::from(
@@ -226,6 +230,7 @@ struct Options {
     bios: Option<PathBuf>,
     shot: Option<PathBuf>,
     require_4k120: bool,
+    require_audio: bool,
     wav: Option<PathBuf>,
     atlas: Option<PathBuf>,
     scale: usize,
@@ -250,6 +255,7 @@ impl Default for Options {
             bios: None,
             shot: None,
             require_4k120: false,
+            require_audio: false,
             wav: None,
             atlas: None,
             scale: 4,
@@ -1069,6 +1075,14 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
         (sum / pcm.len().max(1) as f64).sqrt()
     };
     let non_zero = pcm.iter().filter(|&&s| s != 0).count();
+    // `--require-audio`: a run that should make noise must make some. Cheap regression gate (the
+    // reference project's audio-check is the per-second RMS version, which needs continuous BGM first).
+    if opts.require_audio && non_zero == 0 {
+        return Err(format!(
+            "no audio: {frames} frames produced {peak} peak and 0 non-zero samples (a board that cannot \
+             run the cartridge is silent by design — check the BIOS and the input script)"
+        ));
+    }
     {
         let z = &mvs.sound.z80;
         println!(
@@ -1166,6 +1180,32 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
         );
         // The M1's NMI handler masks the command with 0x3F and jumps through a 16-bit table it builds at
         // $FD25 in sound RAM, so this is the only way to name a command's handler.
+        // The BGM chain: $0799 starts the next ADPCM-B segment while $FA1D is non-zero, using the pointer
+        // in $FA1E. Zero writes means nothing re-armed the music.
+        // The XM/cheat table for KOF '97 documents `audiocpu.pb@FDE0` as the "No Background Music" byte,
+        // i.e. $FDE0 gates BGM in sound RAM. Dump it with the work-RAM addresses the same table names
+        // (player 1 mode/characters, energy, the MVS/AES bit) for a real-hardware cross-check.
+        println!(
+            "  sound RAM $FDDE..$FDF0: {:02x?}",
+            (0..0x12).map(|i| mvs.sound.ram_byte(0xFDDE + i)).collect::<Vec<u8>>()
+        );
+        println!(
+            "  work RAM (cheat table): 10A83A timer={:#04x} 10A849 mode={:#04x} 10A84B..4D chars={} 108239 energy={:#04x} 10FD82 mvsaes={:#04x}",
+            mvs.read8(0x10A83A),
+            mvs.read8(0x10A849),
+            format!("{:02x}/{:02x}/{:02x}", mvs.read8(0x10A84B), mvs.read8(0x10A84C), mvs.read8(0x10A84D)),
+            mvs.read8(0x108239),
+            mvs.read8(0x10FD82)
+        );
+        println!(
+            "  BGM chain: $0799={}  $FA1D writes={} value={:#04x}  $FA1E writes={} value={:#06x}  $FDBA={:#04x}",
+            mvs.sound.visited[0x0799],
+            mvs.sound.fa1d_writes,
+            mvs.sound.ram_byte(0xFA1D),
+            mvs.sound.fa1e_writes,
+            mvs.sound.ram_byte(0xFA1E) as u16 | ((mvs.sound.ram_byte(0xFA1F) as u16) << 8),
+            mvs.sound.ram_byte(0xFDBA)
+        );
         println!(
             "  M1 NMI: $0066={} cmd1->$0E20={} cmd3->$0FFE={} | timer IRQ $0038={} irq_taken={} nmi_taken={} iff1={}",
             mvs.sound.visited[0x66],

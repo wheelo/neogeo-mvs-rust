@@ -53,6 +53,9 @@ pub struct Sound {
     /// How many times the driver wrote the first byte of its NMI command table ($FD25). Zero means the
     /// table was never built, so a dispatched command has nowhere to go.
     pub fd25_writes: u64,
+    /// Writes to the M1's BGM chain state (`$FA1D` countdown, `$FA1E` segment pointer).
+    pub fa1d_writes: u64,
+    pub fa1e_writes: u64,
     /// 68k cycles handed to the sound board so far; the Z80 target is `z80_clock_accum / 3`. Accumulating
     /// here (instead of adding to `z80.cycles` per call) keeps the Z80 clock in step with the 68k one.
     z80_clock_accum: u64,
@@ -80,6 +83,8 @@ impl Sound {
             reads: 0,
             visited: vec![false; 0x10000],
             fd25_writes: 0,
+            fa1d_writes: 0,
+            fa1e_writes: 0,
             z80_clock_accum: 0,
             ram_fail_seen: false,
             trace_vec: [false; 2],
@@ -119,6 +124,11 @@ impl Sound {
     }
 
     /// Diagnostics: a hex dump of sound RAM (addresses $F800-$FFFF map to 0..0x7FF).
+    /// One byte of the sound RAM (diagnostics).
+    pub fn ram_byte(&self, addr: u16) -> u8 {
+        self.ram[(addr as usize) & 0x7FF]
+    }
+
     pub fn ram_debug(&self, from: u16, len: usize) -> String {
         let base = (from as usize) & 0x7FF;
         let mut out = String::new();
@@ -290,6 +300,12 @@ impl Z80Bus for Sound {
         if addr >= 0xF800 {
             if addr == 0xFD25 {
                 self.fd25_writes += 1;
+            }
+            if addr == 0xFA1D {
+                self.fa1d_writes += 1;
+            }
+            if addr == 0xFA1E || addr == 0xFA1F {
+                self.fa1e_writes += 1;
             }
             self.ram[(addr as usize) & 0x7FF] = value;
         }
