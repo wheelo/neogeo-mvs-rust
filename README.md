@@ -102,6 +102,19 @@ audio self-test and says why. Drop an extracted `neogeo.zip` (or `sp-s2.sp1`, `s
 - Not done: a full match played through, FM sample-exactness vs `ymfm`, a frame-by-frame comparison
   against MAME.
 
+## Docker (board only)
+
+The board, the CPU, the video chip and the sound chip are portable Rust with no dependencies, so they
+build and test in a plain container. The macOS app cannot (Objective-C + Metal).
+
+```sh
+docker build -t neogeo-mvs .
+docker run --rm neogeo-mvs                                   # 91 board tests
+docker run --rm -v "$PWD/roms:/roms" neogeo-mvs kof98 verify /roms
+```
+
+Your ROMs and BIOS are yours to mount; the image contains none.
+
 ## Legal
 
 No game data, no BIOS, no keys. Run it on cartridges **you own**; *The King of Fighters* and *Neo Geo* are

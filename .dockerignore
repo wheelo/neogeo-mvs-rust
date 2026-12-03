@@ -1,0 +1,8 @@
+target/
+dist/
+.roms-local/
+.git/
+*.zip
+*.wav
+*.hdat
+docs/*.png
