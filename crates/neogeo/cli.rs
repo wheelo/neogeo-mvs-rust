@@ -1138,6 +1138,15 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
                     mvs.backup_locked,
                     mvs.pads1.coin,
                 );
+                eprintln!(
+                    "[snd] f{board_frame}: fdba($FDBA)={:02x} reply={:02x} rep_reads={} status_reads={} fa1d={:02x} fa1e={:04x}",
+                    mvs.sound.ram_byte(0xFDBA),
+                    mvs.sound.reply(),
+                    mvs.sound_reply_reads,
+                    mvs.sound_status_reads,
+                    mvs.sound.ram_byte(0xFA1D),
+                    u16::from_le_bytes([mvs.sound.ram_byte(0xFA1E), mvs.sound.ram_byte(0xFA1F)]),
+                );
             }
         }
         if snap_frame == Some(board_frame) {
