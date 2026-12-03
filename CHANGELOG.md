@@ -93,6 +93,42 @@ Dates are the day the change landed in this tree. This project ships **no game d
   (`docs/AUDIO.md`).
 - No frame-by-frame comparison against MAME yet.
 
+### Cartridges and apps
+
+The two repositories this project merges were 95% the same code, so entries that were duplicated are
+recorded once here (board-level items above, cartridge/app-level items below).
+
+- **Every cartridge is a table row.** `crates/neogeo/src/roms.rs`'s `Game` enum holds each cartridge's
+  file names and sizes; `games/kof98` and `games/kof97` are a manifest plus a 20-line `main.rs`. KOF '97's
+  spec: 5 MiB program, 128 KiB M1, 12 MiB samples, 40 MiB sprites, `232-*` names, ACA gzip repack.
+- **One presenter for every cartridge.** `app/macos/build.sh kof98|kof97` picks the bundle identifier,
+  which decides the preferred cartridge and the per-app support folder (config, log, default ROMs).
+- **Real key presses reach the game.** `addLocalMonitorForEventsMatchingMask:` returns an object that is
+  removed when deallocated; the result was discarded, so under ARC the monitor went away and only the
+  synthetic `KOF98_KEYTEST` path worked (`2`/`3`/`4` and `U`/`I`/`O`/`P` did nothing). The monitor is held
+  now. Mapping re-verified: 32/34/31/35 → `0xFFEF/0xFFDF/0xFFBF/0xFF7F` (A/B/C/D), 19/20/21 →
+  coin / start / minus.
+- **An old `config.json` no longer overrides the default keys.** The file is versioned (`"version": 2`);
+  older files are ignored and rewritten.
+- **Controls**: `U I O P` = A/B/C/D, `2` = coin, `3` = start, `8` = A+B+C, `9` = A+B+C+D,
+  `=`/keypad `+` = front-end `+`, `-`/keypad `-`/`4`/`Esc` = front-end `−`, `W A S D` = directions,
+  `1` = the info panel. Game controllers through GameController (Switch Pro, Joy-Cons, Xbox, DualSense,
+  MFi).
+- **`1` info panel** (semi-transparent overlay: FPS, size, filter, speed, frames, hotkey list).
+  `KOF98_HUD=1` starts it visible; `KOF98_SHOT_UI=<png>` renders the view tree (panel included) to a PNG.
+- **Input scripts can press `plus` / `minus`**, so a headless run can confirm a mode like the app's `=`
+  key (port bits 10/11, the same bits the presenter sends).
+- **The picture no longer sits flush with the window edge** (2% inset, so the bottom HUD row is not
+  clipped by the frame).
+- **The game runs at the arcade's 59.19 Hz**, not at the display's refresh rate (120 Hz panels ran it at
+  2x).
+
+### Verified with a BIOS
+
+- KOF '98: BIOS self-test → attract screens (`INSERT COIN`, the demo's `TIME 20` HUD).
+- KOF '97: BIOS self-test → `NEO-GEO / MAX 330 MEGA` → `SCORE RANKING`, then coin + start reaches
+  `MODE SELECT` / character select. Pictures in `docs/kof97-*.png`.
+
 ## [0.1.0]
 
 - First cut: MVS board model (68000, LSPC, Z80 + YM2610), four 4K filters in linear light,

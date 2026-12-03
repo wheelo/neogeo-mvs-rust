@@ -1,5 +1,11 @@
 # neogeo-mvs-rust
 
+[![ci](https://github.com/wheelo/neogeo-mvs-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/wheelo/neogeo-mvs-rust/actions/workflows/ci.yml)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen.svg)](#build-and-use)
+[![tests: 91](https://img.shields.io/badge/tests-91-brightgreen.svg)](#build-and-use)
+[![no game data](https://img.shields.io/badge/ships%20no-game%20data-lightgrey.svg)](#legal)
+
 > **A readable Neo Geo MVS board model in Rust, with a native 4K presentation pipeline.** One board,
 > many cartridges — KOF '98, KOF '97, and the next one is a table row and a 20-line `main.rs`.
 
