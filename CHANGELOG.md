@@ -129,7 +129,20 @@ recorded once here (board-level items above, cartridge/app-level items below).
 - KOF '97: BIOS self-test → `NEO-GEO / MAX 330 MEGA` → `SCORE RANKING`, then coin + start reaches
   `MODE SELECT` / character select. Pictures in `docs/kof97-*.png`.
 
-## [0.1.0]
+## [0.1.0] — first public cut
+
+Tagged `v0.1.0`. **You need your own cartridge ROM and your own system ROM (BIOS):** this repository ships
+neither, and it never will.
+
+- One board, many cartridges: `crates/neogeo` is the MVS hardware; `games/kof98` and `games/kof97` are a
+  manifest plus a 20-line `main.rs`. Cartridges are now a data table (`CARTRIDGES`), so adding a game is
+  one row.
+- `cargo build --release --offline` builds all three binaries; `cargo test` passes 91 board tests.
+- macOS app: `app/macos/build.sh kof98|kof97`.
+- BIOS boots fully; KOF '98 renders its attract screens, KOF '97 reaches MODE SELECT / character select.
+- Audio produces sound (peak 5,120 on a coin + start run) but **not continuous BGM yet** — see
+  `docs/AUDIO-FIXES.md` for how far the sound board got and what is still open.
+
 
 - First cut: MVS board model (68000, LSPC, Z80 + YM2610), four 4K filters in linear light,
   CPU/GPU cross-checked, macOS / iOS / Windows presenters, 24–28 self-test gates.
