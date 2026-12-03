@@ -111,9 +111,10 @@ audio self-test and says why. Drop an extracted `neogeo.zip` (or `sp-s2.sp1`, `s
   to `$00a966`. The register dump at the write gives `A0=$0010ae72` (source), `A1=$003c0000` (LSPC), and
   `KOF98_WATCH_RAM=10ae70` names the culprit: cartridge `pc $00ad2e`, the `MOVE.L D0,(A0)+`/`DBRA` loop at
   `$ad2c` that clears 256 bytes at `A5+$2E70`. That loop is in the sprite-upload routine at `$ac76`, which
-  uploads the cleared block to the sprite-Y window when the layer-control byte `A5+$2789` says "off" — so
-  the blank is the game **deliberately turning the sprite layer off**, not a bad jump. It never turns it
-  back on: nothing re-enables `A5+$2789` or rebuilds `$10AE70`. Work RAM
+  reads a control byte at `A5+$2789`; a follow-up `KOF98_WATCH_CHANGE=10a789 KOF98_WATCH_MASK=03` shows
+  its layer-enable low bits are `03` from ~84.7M to ~486M, so the ~frame-625 blank is **not** a
+  layer-disable. Watching the buffer (`KOF98_WATCH_CHANGE=10ae70`) shows it is cleared by `$ad2e` and
+  rebuilt by `$0062fc` **every frame**, past 130M — so which sprite entries stop is still open. Work RAM
   still never shows a round starting (`10A83A` stays 0), and nothing queues BGM (`$FA1D`/`$FA1E` stay 0,
   `$0799` is never called).
 

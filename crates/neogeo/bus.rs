@@ -177,6 +177,16 @@ pub struct Mvs {
     /// Optional forensic watch: log (once) the PC that writes a zero into this work-RAM address.
     /// Set from `KOF98_WATCH_RAM=<hex>`; answers "who zeroed the sprite source".
     pub watch_ram: Option<u32>,
+    /// Optional forensic watch: log every *change* of this work-RAM byte with the writing PC and
+    /// cycle. Set from `KOF98_WATCH_CHANGE=<hex>`; answers "who turns the layer off / on".
+    pub watch_change: Option<u32>,
+    /// Bits compared by `KOF98_WATCH_CHANGE` (`KOF98_WATCH_MASK=<hex>`, default `0xff`). The sprite
+    /// upload only uses `byte & 3`, so mask `03` ignores the per-frame bit-7 toggle.
+    watch_mask: u8,
+    /// Only start the `KOF98_WATCH_CHANGE` log at this cycle (`KOF98_WATCH_FROM=<n>`, default 0).
+    watch_from: u64,
+    watch_last: Option<u8>,
+    watch_count: u32,
 }
 
 impl Mvs {
@@ -261,6 +271,23 @@ impl Mvs {
                 )
                 .ok()
             }),
+            watch_change: std::env::var("KOF98_WATCH_CHANGE").ok().and_then(|s| {
+                u32::from_str_radix(
+                    s.trim().trim_start_matches("0x").trim_start_matches('$'),
+                    16,
+                )
+                .ok()
+            }),
+            watch_last: None,
+            watch_count: 0,
+            watch_mask: std::env::var("KOF98_WATCH_MASK")
+                .ok()
+                .and_then(|s| u8::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
+                .unwrap_or(0xFF),
+            watch_from: std::env::var("KOF98_WATCH_FROM")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0),
         }
     }
 
@@ -682,6 +709,7 @@ impl Bus for Mvs {
                 let i = (addr - 0x100000) as usize & (WORK_RAM_SIZE - 1);
                 self.work_ram[i] = value;
                 self.watch_ram_hit(i, value == 0);
+                self.watch_change_byte(i, value);
             }
             // MAME maps the whole $2FFFF0-$2FFFFF window to `write_banksel`; KOF '98 writes the
             // selector at $2FFFFE, so a decoder that stopped at $2FFFF1 swallowed it and the cart
@@ -747,6 +775,8 @@ impl Bus for Mvs {
                 self.work_ram[i] = (value >> 8) as u8;
                 self.work_ram[i + 1] = value as u8;
                 self.watch_ram_hit(i, value == 0);
+                self.watch_change_byte(i, (value >> 8) as u8);
+                self.watch_change_byte(i + 1, value as u8);
             }
             0x2FFFF0..=0x2FFFFF => self.set_bank(value),
             0x300000..=0x31FFFF => self.kick_watchdog(),
@@ -808,6 +838,37 @@ impl Mvs {
             );
             self.watch_ram = None;
         }
+    }
+
+    /// `KOF98_WATCH_CHANGE=<hex>`: log every change of this work-RAM **byte** (old -> new) with the
+    /// writing PC and cycle, capped. Answers "who turns the sprite layer off, and does it come on".
+    fn watch_change_byte(&mut self, i: usize, value: u8) {
+        let Some(w) = self.watch_change else { return };
+        let wi = (w.wrapping_sub(0x100000) as usize) & (WORK_RAM_SIZE - 1);
+        if wi != i || self.watch_count >= 64 || self.cycles < self.watch_from {
+            return;
+        }
+        let mask = self.watch_mask;
+        let changed = match self.watch_last {
+            Some(v) => (v & mask) != (value & mask),
+            None => true,
+        };
+        if !changed {
+            return;
+        }
+        let from = match self.watch_last {
+            Some(v) => format!("{:02x}", v & mask),
+            None => "??".into(),
+        };
+        eprintln!(
+            "[watch] RAM ${:06x}: {from} -> {:02x} (full {value:02x}) from pc ${:06x} at cycles {}",
+            0x100000 + i,
+            value & mask,
+            self.cpu_pc,
+            self.cycles
+        );
+        self.watch_last = Some(value);
+        self.watch_count += 1;
     }
 
     /// The half of palette RAM the LSPC is currently reading (MAME `set_palette_bank`: the latch

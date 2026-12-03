@@ -65,8 +65,11 @@ Dates are the day the change landed in this tree. This project ships **no game d
   that first zeroes the sprite/FIX blocks — enough to tell "jumped into empty cartridge space" from
   "already sliding through NOPs". `KOF98_VRAM_TRACE=1` now also dumps the whole 68k register file at that
   write (`A0`/`A1` name the copy's source and destination), and `KOF98_WATCH_RAM=<hex>` reports the
-  cartridge PC that first zeroes that work-RAM address after the boot clear. Together they pinned the
-  KOF '98 blank to the sprite-upload routine's `$ad2c` clear loop, gated by `A5+$2789`.
+  cartridge PC that first zeroes that work-RAM address after the boot clear. `KOF98_WATCH_CHANGE=<hex>`
+  (with `KOF98_WATCH_MASK` / `KOF98_WATCH_FROM`) logs every change of a work-RAM byte. Together they traced
+  the KOF '98 blank to the sprite-upload routine's `$ad2c` clear loop on `A5+$2E70`; a masked
+  `KOF98_WATCH_CHANGE=10a789 KOF98_WATCH_MASK=03` then showed the layer-enable bits stay `03` from ~84.7M to
+  ~486M, so the blank is **not** a layer-disable and the exact gate is still open.
 - **`1` info panel** (semi-transparent, above the Metal layer): FPS, drawable size, filter, run speed,
   frame count and the hotkey list. `KOF98_HUD=1` starts it visible.
 - `KOF98_SHOT_UI=<png>`: write the window's **view tree** (so the panel is included) to a PNG at
