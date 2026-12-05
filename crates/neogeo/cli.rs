@@ -925,7 +925,7 @@ fn dump_sprite_tables(mvs: &Mvs) {
         let mut line = String::new();
         for (i, &n) in mvs.vram_write_blocks.iter().enumerate() {
             if n > 0 {
-                line.push_str(&format!("{:04x}:{n} ", i * 0x100));
+                line.push_str(&format!("{:04x}:{n} ", i * 0x10));
             }
         }
         println!("  VRAM writes per $100 block: {line}");
@@ -1023,7 +1023,7 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
     let sample_frame = std::env::var("KOF98_PC_SAMPLE")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok());
-    let mut pages = vec![0u64; 0x1_0000];
+    let mut pages = vec![0u64; 0x10_0000];
     // `KOF98_SNAP_AT=<frame>` dumps key state (and, with `KOF98_SNAP_PATH`, all of work RAM) at that
     // frame — the baseline for comparing a good frame with the black one.
     let snap_frame = std::env::var("KOF98_SNAP_AT")
@@ -1105,7 +1105,7 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
                 cpu.interrupt(&mut mvs, level);
             }
             if sampling {
-                pages[((cpu.pc >> 8) & 0xFFFF) as usize] += 1;
+                pages[((cpu.pc >> 4) & 0xFFFFF) as usize] += 1;
             }
             while since - audio_done >= AUDIO_CHUNK {
                 let n = (since - audio_done) / CYCLES_PER_48K;
@@ -1181,15 +1181,15 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
             let mut idx: Vec<usize> = (0..pages.len()).filter(|&i| pages[i] > 0).collect();
             idx.sort_by_key(|&i| std::cmp::Reverse(pages[i]));
             eprintln!(
-                "[pc-sample] frame {board_frame}: {} distinct 256-byte pages over {} samples; hottest:",
+                "[pc-sample] frame {board_frame}: {} distinct 16-byte buckets over {} samples; hottest:",
                 idx.len(),
                 pages.iter().sum::<u64>()
             );
             for &i in idx.iter().take(12) {
                 eprintln!(
                     "  ${:06x}..${:06x}: {}",
-                    i * 0x100,
-                    i * 0x100 + 0xFF,
+                    i * 0x10,
+                    i * 0x10 + 0xF,
                     pages[i]
                 );
             }
