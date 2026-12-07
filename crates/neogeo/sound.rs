@@ -45,6 +45,15 @@ pub struct Sound {
     /// value is 0. Their ratio is "how much music is the engine actually being asked to play".
     pub note_on_path: u64,
     pub note_off_path: u64,
+    /// Exit counts of the M1 song loader at `$0AC0`: `$0ADC` = no entry in the pointer table,
+    /// `$0AED` = a higher-priority song is already playing, `$0B0D` = the call that starts it.
+    pub song_no_entry: u64,
+    pub song_busy: u64,
+    pub song_start: u64,
+    /// `$10B3` = "stop every channel" (it clears `$FD0A`, the "a song is playing" flag).
+    pub stop_all: u64,
+    /// How many opcode fetches have been echoed to the console (capped).
+    op_logged: u32,
     /// Histogram of the note value (D) at the M1's note dispatcher `$0368`. If this is nearly all
     /// zero, the song is asking for silence, not for notes.
     pub note_value_hist: [u32; 256],
@@ -70,6 +79,8 @@ pub struct Sound {
     step_pc: u16,
     /// SP of the instruction being executed; its top word is the caller of the helper at `$26AE`.
     step_sp: u16,
+    /// HL of the instruction being executed (the script pointer at the music interpreter).
+    step_hl: u16,
     /// Which program addresses the Z80 has executed: intersected with the reply stores it says whether
     /// the driver ever reaches the point where it answers the 68000.
     pub visited: Vec<bool>,
@@ -109,6 +120,11 @@ impl Sound {
                 .and_then(|s| s.trim().parse::<u64>().ok()),
             note_on_path: 0,
             note_off_path: 0,
+            song_no_entry: 0,
+            song_busy: 0,
+            song_start: 0,
+            stop_all: 0,
+            op_logged: 0,
             note_value_hist: [0; 256],
             ym: Ym2610::default(),
             port_in_counts: [0; 256],
@@ -118,6 +134,7 @@ impl Sound {
             step_clock: 0,
             step_pc: 0,
             step_sp: 0,
+            step_hl: 0,
             visited: vec![false; 0x10000],
             fd25_writes: 0,
             fa1d_writes: 0,
@@ -334,16 +351,25 @@ impl Sound {
             self.step_clock = cpu.cycles;
             self.step_pc = cpu.pc;
             self.step_sp = cpu.sp;
+            self.step_hl = ((cpu.h as u16) << 8) | cpu.l as u16;
             // `KOF98_SND_EVENTS`: at `$1C65` the music interpreter has just fetched a script byte into A
             // and is about to test it against `$FF` (end of script). Logging it shows the script the
             // driver is actually running, and whether it ends immediately.
             if cpu.pc == 0x1C65 && self.event_count < 20_000 {
                 self.event("OP", cpu.cycles, cpu.a as u16);
+                self.op_logged += 1;
+                if self.op_logged <= 200 {
+                    eprintln!("  [op] {:#04x} from ${:#06x}", cpu.a, self.step_hl);
+                }
             }
             match cpu.pc {
                 0x0391 => self.note_on_path += 1,
                 0x03AA => self.note_off_path += 1,
                 0x0368 => self.note_value_hist[cpu.d as usize & 0xFF] += 1,
+                0x0ADC => self.song_no_entry += 1,
+                0x0AED => self.song_busy += 1,
+                0x0B0D => self.song_start += 1,
+                0x10B3 => self.stop_all += 1,
                 _ => {}
             }
             let outcome = cpu.step(self);
@@ -444,6 +470,15 @@ impl Z80Bus for Sound {
     fn write(&mut self, addr: u16, value: u8) {
         // Only $F800-$FFFF is writable; the rest is program ROM.
         if addr >= 0xF800 {
+            // `KOF98_SND_EVENTS`: who initialises the channel structs at `$F9DB` (5 bytes each)?
+            // `$1DB0` is the only symbolic reference in the ROM, so a write probe is the short way
+            // to the routine that should load a song into them.
+            if (0xF9DB..=0xF9F3).contains(&addr) && self.event_count < 20_000 {
+                let pc = self.step_pc;
+                let clock = self.step_clock;
+                self.event("CHW", clock, value as u16);
+                eprintln!("  [chw] ${addr:04x} = {value:#04x} pc=${pc:04x}");
+            }
             if addr == 0xFD25 {
                 self.fd25_writes += 1;
             }

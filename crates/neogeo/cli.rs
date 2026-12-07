@@ -1495,6 +1495,25 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
             mvs.sound.visited[0x0175],
         );
         println!(
+            "  M1 command path: act2@$01A4={} act5@$06CD={} seg@$06F0={} act3@$01D3={} act4@$0AC0={}",
+            mvs.sound.visited[0x01A4],
+            mvs.sound.visited[0x06CD],
+            mvs.sound.visited[0x06F0],
+            mvs.sound.visited[0x01D3],
+            mvs.sound.visited[0x0AC0],
+        );
+        println!(
+            "  M1 song loader: no_entry {} busy {} start {} stop_all {} | fd0a={:02x} fd0b={:02x} fd12={:02x} fd19={:02x}",
+            mvs.sound.song_no_entry,
+            mvs.sound.song_busy,
+            mvs.sound.song_start,
+            mvs.sound.stop_all,
+            mvs.sound.ram_byte(0xFD0A),
+            mvs.sound.ram_byte(0xFD0B),
+            mvs.sound.ram_byte(0xFD12),
+            mvs.sound.ram_byte(0xFD19),
+        );
+        println!(
             "  M1 note dispatcher: note-on path {} times, note-off path {} times (note value 0)",
             mvs.sound.note_on_path, mvs.sound.note_off_path
         );

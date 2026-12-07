@@ -448,3 +448,81 @@ The fix therefore belongs upstream of everything touched so far: find what write
 consumed at `$2170` (`LD B,(HL)` with `HL` from the channel struct at `$F9DB`) and why it is never
 set. `KOF98_SND_EVENTS` (`E OP`), the two `visited` probe lines and the note-path counters added here
 are the instruments for that; nothing else about the audio path needs changing.
+
+## 11. Correction: songs *are* loaded and played — and the command protocol that does it
+
+§8/§10 concluded "nothing ever loads a song". That is wrong, and the command path shows why: the
+driver does load and start songs. What follows is the actual protocol, read out of the M1 and measured.
+
+### 11.1 The command protocol
+
+`$0066` (NMI) takes the byte the 68k latched and:
+- `1` → `$0DBB` → reply 0, `SP=$FFFC`, `PUSH $0E20`, `RETN` (re-enter the driver's init),
+- `3` → `$0DC9` → the same with `$0FFE`,
+- anything else → queued into `$FD25[]`.
+
+The dispatcher is `$0175`:
+
+```
+$0175: CP $20 ; JR NC,$017C     ; < $20  -> $0D6B table
+       JP $0D6B
+$017C: LD D,A ; SUB $20 ; LD E,A ; LD A,D ; LD D,0
+       LD HL,$3038              ; cmd -> action table (ROM)
+       ADD HL,DE
+       LD A,(HL) ; OR A ; RET Z ; DEC A
+       JP Z,$0D6B ; DEC A ; JP Z,$01A4 ; DEC A ; JP Z,$01D3
+       DEC A ; JP Z,$06CD       ; action 4
+       DEC A ; JP Z,$0AC0       ; action 5
+```
+
+So the action codes are:
+
+| `$3038[cmd-$20]` | target | meaning |
+|---|---|---|
+| 0 | — | nothing |
+| 1 | `$0D6B` | opcode table |
+| 2 | `$01A4` | channel-0 housekeeping (commands `$20..$56`) |
+| 3 | `$01D3` | other |
+| 4 | `$06CD` | ADPCM-B segment start |
+| 5 | **`$0AC0`** | **song loader** |
+
+The table's non-zero entries are `$20..$4B`, `$50..$56` → 2, and **`$65`, `$70..$73`, `$7A`, `$7F` → 5**.
+
+### 11.2 The song loader (`$0AC0`), and it works
+
+```
+$0AC0: A = $FD18 -> $FD19 ; CALL $0B62
+$0ACA: HL = $3118 ; E = ($3118)          ; base = $60 (song 0)
+$0ACE: A = cmd - $60 ; HL = ($2E00)      ; pointer table = $331E
+$0AD5: HL += 2*A ; HL = word at HL       ; song pointer
+$0ADC: RET Z                             ; 0 = no such song
+$0ADD: compare $FD19 with $329D ($7F), check $FD12
+$0AF8: B = song[4]                       ; the song's priority
+$0AF9: if $FD0A != 0 and $FD0B > B -> RET (a higher-priority song wins)
+$0B04: $FD0B = B ; $FD0A = $FF ; CALL $0C6D (silence) ; IY = $D121, 4 channels
+```
+
+`$7F` is a real song id: index `$1F`, entry at `$335C` = **`$774B`**, a valid header with four
+channel pointers (`$7759`, `$77A2`, `$77E3`, `$7824`).
+
+Measured over 2,400 frames with a coin+start+A input:
+
+| exit | count |
+|---|---|
+| `$0ADC` no such song | 5 |
+| `$0AED` a higher-priority song is playing | 0 |
+| `$0B0D` **song start** | **5** |
+| `$10B3` stop-all (clears `$FD0A`) | 1 |
+
+and the interpreter is seen fetching real song bytes: `$7B57`, `$7D3E`, `$7DD9`, `$7E78`, with real
+opcodes (`$26`, `$07`, `$2C`, `$08`, `$31`, `$03`, `$2A`, `$0E`). The channel work area is `$D121`
+(four 8-byte entries), **not** `$F9DB` — that one is a different, note-off-only structure, which is why
+its write probe only ever saw zeroes.
+
+### 11.3 What this means for the audible result
+
+Songs start (5×) and are read, so the remaining question is narrower than "no music": playback begins
+and then **stops** (`$FD0A` ends 0, and one stop-all is recorded), and the note dispatcher spends
+99.75% of its calls in the note-off path (§10). The next step is which call clears `$FD0A` and what
+makes the engine's note values 0 — both now have counters (`stop_all`, `song_*`, `note_*`) and a
+pointer log (`[op] <op> from <addr>`).

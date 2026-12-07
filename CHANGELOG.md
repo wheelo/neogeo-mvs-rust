@@ -5,6 +5,23 @@ Dates are the day the change landed in this tree. This project ships **no game d
 ## [Unreleased]
 
 ### Added
+- The `audio` summary now prints the M1 song loader's exits (`no_entry`/`busy`/`start`/`stop_all`) with
+  `$FD0A`/`$FD0B`/`$FD12`/`$FD19`, and `KOF98_SND_EVENTS` echoes the first 200 opcode fetches with their
+  address (`[op] <op> from $addr`).
+
+### Findings (2,400 frames, coin + start + A) — corrects §8/§10
+- **Songs *are* loaded.** The command protocol is `$3038` (ROM) → action: `$0175` maps a command to one
+  of five (`1` → `$0D6B`, `2` → `$01A4`, `3` → `$01D3`, `4` → `$06CD` ADPCM-B segment, `5` → `$0AC0`
+  song loader). `$20..$4B`/`$50..$56` → 2 and **`$65`, `$70..$73`, `$7A`, `$7F` → 5**; `$7F` is song
+  index 31 → `$774B`, a valid header with four channel pointers.
+- Measured loader exits: `no_entry 5`, `busy 0`, **`start 5`**, `stop_all 1`. The interpreter fetches
+  real song bytes (`$7B57`, `$7D3E`, `$7DD9`, `$7E78`; opcodes `$26/$07/$2C/$08/$31/$03/$2A/$0E`).
+- The channel work area is **`$D121`** (four 8-byte entries), not `$F9DB`; the latter is a note-off-only
+  structure, which is why its write probe only saw zeroes.
+- Remaining: which call clears `$FD0A` (playback ends) and why the note values are 0 (99.75% note-off).
+  `docs/AUDIO-EVENTS.md` §11.
+
+### Added
 - The `audio` summary now counts the M1 note dispatcher's **note-on path** (`$0391`) and **note-off
   path** (`$03AA`), and histograms the note value at `$0368`.
 
