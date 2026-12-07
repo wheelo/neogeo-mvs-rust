@@ -460,8 +460,8 @@ impl Ym2610 {
                     {
                         let c = &self.fm[ch];
                         eprintln!(
-                            "[ym] key-on ch{ch} fnum={} block={} mult={:?} pan={:#04x}",
-                            c.fnum, c.block, c.multiple, c.pan
+                            "[ym] key-on ch{ch} fnum={} block={} mult={:?} pan={:#04x} alg={} fb={} ar={:?} dr={:?} sr={:?} sl={:?} rr={:?} tl={:?}",
+                            c.fnum, c.block, c.multiple, c.pan, c.algorithm, c.feedback, c.ar, c.dr, c.sr, c.sl, c.rr, c.tl
                         );
                     }
                 }

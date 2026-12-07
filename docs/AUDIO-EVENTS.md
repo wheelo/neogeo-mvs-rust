@@ -155,3 +155,57 @@ KOF98_LATCH_TRACE=1 portable-kof98 audio ... --frames 600 2>&1 | grep 'sel=5'
 | `$194C` | M1 timer-interrupt handler (reads status into `$FD13`/`$FD14`) |
 | `$12EF` | `$27 = $35`: restart timer A (called only when `$FD13` bit 0 is set) |
 | `$3A0000` | MVS system latch; `sel 5` = board SFIX + Z80 ROM select (0 = BIOS) |
+
+## 7. Correction: the MAME WAV used here was a test tone, and MAME's own run is silent
+
+Everything above compares *register traffic* with MAME, which is sound. The **audio** comparison that
+`AUDIO-RADAR.md` reported ("7-13 s matches MAME's RMS") was not: those recordings were made with
+`-sound none`, and in that configuration `-wavwrite` does not record the emulated mixer. It writes a
+**test tone** — the same steady ~1.2 kHz sine on every run, with peaks that never depended on the
+game:
+
+```
+/sound none  : peaks 17665 16048 13836 … (a continuous tone from 4 s)
+default      : peaks 0 0 0 0…            (silent for this input)
+```
+
+Measured with the default audio module, MAME's output for this input is **silent**, which agrees with
+what its register trace has been saying all along:
+
+| MAME, 10 s | observation |
+|---|---|
+| FM writes (`$30-$BF`, both banks) | **0** |
+| FM key-ons (`$28`) | 0 (four writes, all mask 0 = key **off**) |
+| SSG volume `$08-$0A` | 178 writes each, **always 0** |
+| ADPCM-A `$100` | 4 writes, all bit 7 set = key **off** |
+| ADPCM-A total level `$101` | 1 write, `$3F` |
+| ADPCM-B `$10-$1B` | 3 control writes, no playback |
+| 68k→Z80 command writes (`$320000`) | 0 in that window |
+
+So with this input the cartridge driver never programmes an instrument in *either* emulator. The
+practical consequence:
+
+* **MAME cannot be the oracle for "how much sound"** on this input — it is silent. It remains the
+  oracle for *when* and *what* registers get written, which is what §2-§4 use.
+* Our board is the one that makes noise, because its extra timer interrupts run a code path MAME's
+  does not (§2.3), and that path keys ADPCM-A and occasionally FM.
+* The audio is therefore **sparse by construction**: measured over a 2,200-frame run the FM solo has
+  four bursts (470 ms to 2.27 s, 5.2 s of audio in 44 s) and the full mix has 19 bursts (12.2 s of
+  55.8 s). That is what "only a little pulse-like sound" is: a handful of ADPCM-A hits plus the odd
+  FM note, not a broken mixer.
+
+### What the next step has to be
+
+The mixer, the pitch and the levels are now right; what is missing is a **song being queued at all**.
+The chain to watch is the driver's own, not the chip's:
+
+| state | meaning |
+|---|---|
+| `$FA1D` | non-zero while a BGM segment is being played (it stays 0 here) |
+| `$FA1E` | the current segment pointer |
+| `$FD89` | the M6 sequencer's channel pointer (KOF '98 moves it even with no song) |
+| `$0799` | the EOS consumer that starts the next segment while `$FA1D != 0` |
+
+All of them are printed by `KOF98_STATE_EVERY=<n>`. The question to answer next is what makes the
+68k hand a song to the driver in the first place (a command byte plus a song number), which is a
+*music-driver* question, not an audio-path one.

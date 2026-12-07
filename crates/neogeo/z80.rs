@@ -305,6 +305,11 @@ impl Z80 {
 
     fn take_nmi(&mut self, bus: &mut impl Z80Bus) {
         self.halted = false;
+        // The Z80 saves IFF1 into IFF2 and clears IFF1 when an NMI is taken, so maskable
+        // interrupts stay out of the handler; `RETN` restores IFF1 from IFF2. Clearing IFF1 without
+        // saving it made `RETN` restore a stale IFF2, which turned the driver's interrupts back on
+        // after a command NMI.
+        self.iff2 = self.iff1;
         self.iff1 = false;
         self.push(bus, self.pc);
         self.pc = 0x0066;
@@ -678,11 +683,17 @@ impl Z80 {
                     0xF3 => {
                         self.iff1 = false;
                         self.iff2 = false;
+                        if std::env::var_os("KOF98_Z80_IFF_TRACE").is_some() {
+                            eprintln!("  [z80] DI  at ${:04x} clock {}", self.pc, self.cycles);
+                        }
                         4
                     } // DI
                     0xFB => {
                         self.iff1 = true;
                         self.iff2 = true;
+                        if std::env::var_os("KOF98_Z80_IFF_TRACE").is_some() {
+                            eprintln!("  [z80] EI  at ${:04x} clock {}", self.pc, self.cycles);
+                        }
                         4
                     } // EI
                     0xD3 => {
@@ -1718,5 +1729,44 @@ mod tests {
         let cycles = z80.step(&mut ram).expect("DD FF is RST 38h, not an error");
         assert_eq!(z80.pc, 0x0038, "the vector of RST 38h");
         assert!(cycles >= 11, "a RST takes 11 clocks, got {cycles}");
+    }
+
+    #[test]
+    fn an_nmi_saves_and_retn_restores_the_interrupt_state() {
+        // The Z80 copies IFF1 into IFF2 and clears IFF1 when it takes an NMI; `RETN` then restores
+        // IFF1 from IFF2. Clearing IFF1 without saving it made RETN bring back a *stale* IFF2, which
+        // turned the sound driver's maskable interrupts back on after a command NMI.
+        let mut z80 = Z80::new();
+        let mut ram = Ram::new();
+        z80.pc = 0x0100;
+        z80.sp = 0x8000;
+        z80.iff1 = true;
+        z80.iff2 = true;
+        z80.nmi_pending = true;
+        // NMI is taken, and maskable interrupts are held off inside the handler.
+        z80.step(&mut ram).unwrap();
+        assert_eq!(z80.pc, 0x0066);
+        assert!(!z80.iff1, "IFF1 is cleared while the NMI runs");
+        assert!(z80.iff2, "the old IFF1 is saved in IFF2");
+        // `RETN`, and the previous state comes back.
+        ram.mem[0x0066] = 0xED;
+        ram.mem[0x0067] = 0x45;
+        z80.step(&mut ram).unwrap();
+        assert!(z80.iff1, "RETN restores IFF1 from IFF2");
+        assert_eq!(z80.pc, 0x0100, "RETN returns to the interrupted address");
+
+        // The same with interrupts disabled: an NMI must not turn them on.
+        let mut z80 = Z80::new();
+        let mut ram = Ram::new();
+        z80.pc = 0x0100;
+        z80.sp = 0x8000;
+        z80.iff1 = false;
+        z80.iff2 = false;
+        z80.nmi_pending = true;
+        z80.step(&mut ram).unwrap();
+        ram.mem[0x0066] = 0xED;
+        ram.mem[0x0067] = 0x45;
+        z80.step(&mut ram).unwrap();
+        assert!(!z80.iff1, "still disabled after the NMI and RETN");
     }
 }

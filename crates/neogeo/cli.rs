@@ -1506,6 +1506,20 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
                 top.join(" ")
             }
         );
+        // `KOF98_FM_REGS=1`: which FM registers the driver actually wrote. An operator whose AR/DR/SR/RR
+        // are 0 while its TL is set means the envelope writes never reached that operator.
+        if std::env::var_os("KOF98_FM_REGS").is_some() {
+            for bank in 0..2 {
+                let mut s = format!("fm bank{bank}:");
+                for reg in 0x30usize..0xC0 {
+                    let n = mvs.sound.ym.reg_writes[bank][reg];
+                    if n > 0 {
+                        s.push_str(&format!(" {reg:02x}x{n}"));
+                    }
+                }
+                println!("{s}");
+            }
+        }
     }
     println!(
         "audio: {frames} frames -> {} samples @ {} Hz stereo, peak {peak}, rms {rms:.1}, {non_zero} non-zero",

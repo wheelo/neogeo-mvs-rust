@@ -137,9 +137,21 @@ impl Sound {
             self.use_bios_sound = bios;
             if std::env::var("KOF98_SND_TRACE").is_ok() {
                 eprintln!(
-                    "  [snd] Z80 ROM bank -> {}",
-                    if bios { "BIOS sm1" } else { "cartridge M1" }
+                    "  [snd] Z80 ROM bank -> {} at pc ${:04x} iff1={}",
+                    if bios { "BIOS sm1" } else { "cartridge M1" },
+                    self.z80.pc,
+                    self.z80.iff1
                 );
+            }
+            // Experiment (`docs/AUDIO-EVENTS.md`): does restarting the Z80 at the handover reproduce
+            // MAME's quiet timer? MAME itself does not reset, but its handover lands the Z80
+            // interrupt-disabled; a clean M1 boot is the equivalent state.
+            if std::env::var_os("KOF98_SND_RESET_ON_SWITCH").is_some() {
+                let (command, reply) = (self.command, self.reply);
+                self.reset();
+                self.command = command;
+                self.reply = reply;
+                self.use_bios_sound = bios;
             }
         }
     }

@@ -5,6 +5,29 @@ Dates are the day the change landed in this tree. This project ships **no game d
 ## [Unreleased]
 
 ### Fixed
+- **`RETN` restored a stale interrupt state after an NMI.** The Z80 saves `IFF1` into `IFF2` and clears
+  `IFF1` when it takes an NMI; the core cleared `IFF1` without saving it, so `RETN` (`iff1 = iff2`) could
+  re-enable the sound driver's maskable interrupts after a command NMI. Pinned by
+  `z80::tests::an_nmi_saves_and_retn_restores_the_interrupt_state`.
+
+### Changed
+- **The MAME *audio* oracle is retracted.** `-wavwrite` with `-sound none` records a **test tone**, not
+  the emulated mixer: every run produced the same continuous ~1.2 kHz sine (peaks ~17k from 4 s), while
+  the default audio module makes the same run **silent** (all peaks 0). MAME's register trace agrees:
+  no FM writes, SSG volume always 0, ADPCM-A only key-offs, no 68k→Z80 commands in the window.
+  Register-level comparisons still stand; `AUDIO-RADAR.md`'s "matches MAME's RMS" is withdrawn.
+
+### Added
+- `KOF98_FM_REGS=1` (which FM registers the driver actually wrote, per bank), `KOF98_Z80_IFF_TRACE`
+  (every `EI`/`DI` with pc and clock), `KOF98_SND_RESET_ON_SWITCH` (experiment), and key-on traces that
+  now include `algorithm`/`feedback` plus the full operator set.
+
+### Known gaps (measured)
+- **No song is queued**: over 2,200 frames the FM solo has four bursts (5.2 s of audio in 44 s) and the
+  full mix 19 bursts (12.2 s of 55.8 s), with `$FA1D` (a BGM segment playing) still 0. The next step is
+  the 68k → M1 song-command chain, not the mixer — pitch, levels and mixing are now measured correct.
+
+### Fixed
 - **The SM1→M1 handover was never modelled.** MAME resets with `m_use_cart_audio = 0`, so the Z80 starts
   on the BIOS `sm1`; the system latch bit 5 (`$3A0011`) only **swaps the ROM bank** at `$0000-$7FFF`
   under the running Z80, with no CPU reset. The board ran the cartridge M1 from power-on, so its `$27`
