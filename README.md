@@ -55,6 +55,25 @@ app/macos/build.sh kof97      # -> dist/macos/kof97-rust.app
 Both apps share one presenter; the bundle identifier decides which cartridge is preferred, and each app
 keeps its own `~/Library/Application Support/<name>-rust/` (config, log, default ROMs).
 
+### Controls (PC keyboard)
+
+| Key | Action | MVS |
+|---|---|---|
+| `W` `A` `S` `D` | up / left / down / right | joystick |
+| `U` `I` `O` `P` | A / B / C / D | light punch / light kick / heavy punch / heavy kick |
+| `8` / `9` | A+B+C / A+B+C+D | fixed combos |
+| `2` | Coin | add credit |
+| `3` | Start | 1P start |
+| `4` | **open Settings** | — |
+| `5` | **close Settings** | — |
+| `=` (and keypad `+`) | Menu + | front-end "+" |
+| `-` (and keypad `-`, `Esc`) | Menu − | front-end "−" |
+| `1` | show / hide the info panel | — |
+
+Directions and the four attack buttons are rebindable in Settings; the combinations above are fixed.
+Any game controller macOS exposes through GameController works (d-pad or left stick, A/B/X/Y → A/B/C/D,
+Menu → `+`, Options → `−`, L1/R1 → coin/start).
+
 ## Adding a cartridge
 
 1. Add a row to the `Game` enum and its `Sizes` entry in `crates/neogeo/src/roms.rs` (file names, program

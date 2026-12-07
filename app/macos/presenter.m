@@ -88,7 +88,6 @@ static const uint16_t kActionBits[ActionCount] = {
 static const struct { unsigned short key; uint16_t bits; } kFixedKeys[] = {
     { kVK_ANSI_8, PAD_A | PAD_B | PAD_C },
     { kVK_ANSI_9, PAD_A | PAD_B | PAD_C | PAD_D },
-    { kVK_ANSI_4, PAD_MENU_MINUS },
     { kVK_ANSI_KeypadPlus, PAD_MENU_PLUS },
     { kVK_ANSI_KeypadMinus, PAD_MENU_MINUS },
     { kVK_Escape, PAD_MENU_MINUS },
@@ -661,17 +660,20 @@ static const NSInteger kConfigVersion = 2;
     if (code == kVK_Option) return @"Option";
     if (code == kVK_ANSI_KeypadEnter) return @"Keypad Enter";
     TISInputSourceRef source = TISCopyCurrentKeyboardLayoutInputSource();
-    CFDataRef layout = source ? TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) : NULL;
+    // `TISGetInputSourceProperty` returns a property the caller does **not** own, and it is not always
+    // a `CFData` (an input source without a Unicode layout yields something else). Passing that to
+    // `CFDataGetBytePtr` without a type check traps in `__CF_IS_OBJC`, which is what crashed the
+    // settings window on this machine; releasing it is wrong too, because it is not ours.
+    CFTypeRef prop = source ? TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) : NULL;
     NSString *name = nil;
-    if (layout) {
-        const UCKeyboardLayout *keys = (const UCKeyboardLayout *)CFDataGetBytePtr(layout);
+    if (prop && CFGetTypeID(prop) == CFDataGetTypeID()) {
+        const UCKeyboardLayout *keys = (const UCKeyboardLayout *)CFDataGetBytePtr((CFDataRef)prop);
         UInt32 deadKey = 0;
         UniChar chars[4];
         UniCharCount count = 0;
-        if (UCKeyTranslate(keys, code, kUCKeyActionDisplay, 0, LMGetKbdType(), 0, &deadKey, 4, &count, chars) == noErr && count > 0) {
+        if (keys && UCKeyTranslate(keys, code, kUCKeyActionDisplay, 0, LMGetKbdType(), 0, &deadKey, 4, &count, chars) == noErr && count > 0) {
             name = [NSString stringWithCharacters:chars length:count].uppercaseString;
         }
-        CFRelease(layout);
     }
     if (source) CFRelease(source);
     return name ?: [NSString stringWithFormat:@"key %d", code];
@@ -1240,9 +1242,10 @@ static const NSInteger kConfigVersion = 2;
          "  8 / 9        A+B+C / A+B+C+D\n"
          "  2             coin\n"
          "  3             start\n"
-         "  4 / Esc       options  (front-end -)\n"
+         "  4             settings (open)\n"
+         "  5             settings (close)\n"
          "  =  (keypad +) front-end +  (confirm a mode)\n"
-         "  -  (keypad -) front-end -\n"
+         "  -  (keypad -) front-end -   (Esc does the same)\n"
          "\n"
          "Controller\n"
          "  d-pad / left stick, A B X Y, Menu(+), Options(-), L1 coin, R1 start",
@@ -1292,6 +1295,26 @@ static const NSInteger kConfigVersion = 2;
         if (!_hud.isHidden) {
             [self layoutHud];
             [self updateHud:0];
+        }
+        return;
+    }
+    // `4` opens the settings window, `5` closes it (the PC default the README documents). They are
+    // front-end keys, not game inputs, so they never reach the pad word.
+    if (down && code == kVK_ANSI_4) {
+        @try {
+            [self openSettings:nil];
+        } @catch (NSException *e) {
+            fprintf(stderr, "kof98-rust: settings window failed: %s: %s\n",
+                    e.name.UTF8String, e.reason.UTF8String);
+        }
+        return;
+    }
+    if (down && code == kVK_ANSI_5) {
+        @try {
+            [_settings close:nil];
+        } @catch (NSException *e) {
+            fprintf(stderr, "kof98-rust: settings close failed: %s: %s\n",
+                    e.name.UTF8String, e.reason.UTF8String);
         }
         return;
     }

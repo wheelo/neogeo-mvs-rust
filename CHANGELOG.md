@@ -4,6 +4,19 @@ Dates are the day the change landed in this tree. This project ships **no game d
 
 ## [Unreleased]
 
+### Changed
+- **PC keyboard: `4` opens Settings, `5` closes it** (was: `4` was an alias of the front-end `−`).
+  `U I O P` = light punch / light kick / heavy punch / heavy kick, `2`/`3` = coin/start, `=`/`-` (and
+  keypad `+`/`-`, `Esc`) remain the front-end pair. `4`/`5` are front-end keys and never reach the pad
+  word (verified with `KOF98_KEYLOG`). Documented in the README and the `1` panel.
+
+### Fixed
+- **Opening Settings crashed with `EXC_BREAKPOINT` (`__CF_IS_OBJC`).** `-[KofSettings nameFor:]` handed
+  `TISGetInputSourceProperty(..., kTISPropertyUnicodeKeyLayoutData)` to `CFDataGetBytePtr` without a type
+  check — the property is not always a `CFData` — and then released it, though the caller does not own
+  it. Now type-checked (`CFGetTypeID(prop) == CFDataGetTypeID()`), with `CFRelease` only on the copied
+  `TISInputSourceRef`.
+
 ### Added
 - `KOF98_CMD_TRACE=1` logs every 68k `$320000` write with the sending pc and frame (first 400), and
   `KOF98_SND_EVENTS` logs every write to `$FD0A`/`$FD0B`/`$FD12` with frame and pc (`[song]`).
