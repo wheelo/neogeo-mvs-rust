@@ -23,6 +23,10 @@ pub trait Bus {
     /// buses that have no such notion (tests, simple RAM) behaving exactly as before.
     fn set_cpu_pc(&mut self, _pc: u32) {}
 
+    /// The 68000's stack pointer, for diagnostics only (the command probe reads the caller off the
+    /// stack). Default: ignored.
+    fn set_cpu_sp(&mut self, _sp: u32) {}
+
     fn read32(&mut self, addr: u32) -> u32 {
         ((self.read16(addr) as u32) << 16) | self.read16(addr.wrapping_add(2)) as u32
     }
@@ -446,6 +450,7 @@ impl M68k {
         // Keep the bus's notion of "next fetch address" in step: this is what an open-bus read
         // returns, and MAME's 68k reports the same value as `m_maincpu->pc()`.
         bus.set_cpu_pc(self.pc);
+        bus.set_cpu_sp(self.a[7]);
         Ok(v)
     }
 

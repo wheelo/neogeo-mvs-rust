@@ -4,6 +4,19 @@ Dates are the day the change landed in this tree. This project ships **no game d
 
 ## [Unreleased]
 
+### Added
+- `KOF98_CMD_TRACE` now prints the 68k **caller** (return address read off the emulated stack); `Bus`
+  gained a no-op `set_cpu_sp` so the board can report the 68000's SP for that probe.
+
+### Findings
+- **`$7A46` is a ring buffer of command bytes** (write index `$10D938`, read index `$10D939`, queue at
+  `$10D940`), sending one byte per frame from the main loop and skipping `$00`/`$01`; `$7A66` is the only
+  `MOVE.B Dn,$00320000` in the cartridge.
+- **During a match the game asks for sound effects only**: `$1A`, `$1E`, `$1D`, `$AE` every ~30 frames,
+  where `$1A/$1D/$1E` are SFX handlers (`$0EAA`/`$0EF2`/`$0ED4`) and `$AE` is dropped
+  (`$3038[$8E] = 0`). No song id is queued after the coin, which is why there are hits and no BGM.
+- BGM is therefore a game-state question, not an audio one. `docs/AUDIO-EVENTS.md` §13.
+
 ### Changed
 - **PC keyboard: `4` opens Settings, `5` closes it** (was: `4` was an alias of the front-end `−`).
   `U I O P` = light punch / light kick / heavy punch / heavy kick, `2`/`3` = coin/start, `=`/`-` (and

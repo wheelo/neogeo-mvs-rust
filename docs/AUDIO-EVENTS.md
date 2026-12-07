@@ -590,3 +590,51 @@ $7A/$7F`) is never asked again. The open question is therefore narrow and specif
 Instruments for that: `KOF98_CMD_TRACE` (68k command + pc + frame), `KOF98_SND_EVENTS`
 (`[song]`, `[op]`, `[chw]`, `E OP/IRQ/W27/W28/W100`), and the loader/note counters in the `audio`
 summary.
+
+## 13. The cartridge's sound queue, and what it sends during a match
+
+### 13.1 `$7A46` is a ring-buffer of command bytes
+
+The cartridge has exactly **one** place that writes the sound latch (`$7A66`,
+`MOVE.B D0,$00320000`; a full scan of the swapped P ROM finds no other). It is fed by `$7A46`, which
+the main loop calls once per frame from `$A46E` (`JSR $00007A46`, return address `$00A474`):
+
+```
+$7A46: MOVEQ #0,D0
+$7A48: LEA (0x5940,A5),A0        ; A5 = $108000 -> the queue is $10D940
+$7A4C: D0 = ($10D939)            ; read index
+$7A50: CMP.B ($10D938),D0        ; against the write index
+$7A54: BEQ  $7A6C                ; empty -> return
+$7A56: ADDQ.B #1,($10D939)       ; advance the read index
+$7A5A: D0 = (A0,D0.W)            ; take one byte
+$7A5E: BEQ  $7A4C                ; 0x00 is skipped
+$7A60: CMPI.B #1,D0 ; BEQ $7A6C  ; 0x01 is skipped too
+$7A66: MOVE.B D0,$00320000       ; send it
+```
+
+So every byte the 68k sends is one queue entry, and the game writes them into `$10D940` from wherever it
+wants sound.
+
+### 13.2 What it sends once a match is running
+
+From frame ~2200 (`$10A786 = 1a`) the queue delivers, every ~30 frames, the four bytes
+`$1A`, `$1E`, `$1D`, `$AE`. Decoded:
+
+| byte | route | handler |
+|---|---|---|
+| `$1A` | `< $20` → `$0D6B` table | `$0EAA` — SFX 1 (`IX = ($102A)`, `$FD68`/`$FD19` set, `JP $0204`) |
+| `$1D` | `< $20` → `$0D6B` table | `$0EF2` — SFX 2 |
+| `$1E` | `< $20` → `$0D6B` table | `$0ED4` — SFX 3 (`IX = ($142A)`) |
+| `$AE` | `>= $20` → `$3038[$8E] = 0` | **dropped** |
+
+So during a match the game is asking for **sound effects only**. It never puts a song id (`$65`, `$70..$73`,
+`$7A`, `$7F` — the seven entries that reach the loader) on the queue after the coin, which is exactly why
+the mix has hits and no BGM.
+
+### 13.3 Where that leaves things
+
+The audio path is now measured correct end to end (chip, mixer, pitch, levels, Z80 link, command decode),
+and the *reason* there is no background music is a **game-state** question, not an audio one: in this run
+the cartridge never requests a song. The next thing to check is therefore on the 68k side — what writes the
+queue's write index (`$10D938`) and under which condition a song id is chosen; `KOF98_CMD_TRACE` already
+prints every byte with its frame, and `KOF98_WATCH_CHANGE=10d938` can watch the queue's producer.

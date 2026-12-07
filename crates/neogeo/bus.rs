@@ -163,6 +163,8 @@ pub struct Mvs {
     /// fetch). Write-only and unmapped reads answer with the word there — the 68000 open bus —
     /// exactly as MAME's `unmapped_r` (`space.read_word(m_maincpu->pc())`).
     cpu_pc: u32,
+    /// Last stack pointer the CPU reported (diagnostics: the command probe reads the caller).
+    cpu_sp: u32,
     /// The last eight fetch addresses, newest last. A single PC cannot say whether the CPU jumped into
     /// empty cartridge space or was mid-instruction; a short history can.
     pc_hist: PcHistory,
@@ -259,6 +261,7 @@ impl Mvs {
             raster_due: None,
             raster_delta: 0,
             cpu_pc: 0,
+            cpu_sp: 0,
             pc_hist: PcHistory::new(),
             open_bus_recurse: false,
             unmapped: None,
@@ -569,6 +572,10 @@ impl Mvs {
 }
 
 impl Bus for Mvs {
+    fn set_cpu_sp(&mut self, sp: u32) {
+        self.cpu_sp = sp;
+    }
+
     fn set_cpu_pc(&mut self, pc: u32) {
         self.cpu_pc = pc & 0x00FF_FFFF;
         self.pc_hist.push(self.cpu_pc);
@@ -761,8 +768,22 @@ impl Bus for Mvs {
                 if addr & 1 == 0 {
                     self.sound_commands += 1;
                     if std::env::var_os("KOF98_CMD_TRACE").is_some() && self.sound_commands <= 400 {
+                        // The routine that sends a command has no static caller, so read its caller
+                        // off the 68k stack: SP points at the return address (work RAM here).
+                        let sp = self.cpu_sp as usize;
+                        let ret = if (0x100_000..0x110_000).contains(&sp) {
+                            let i = sp - 0x100_000;
+                            u32::from_be_bytes([
+                                self.work_ram[i],
+                                self.work_ram[i + 1],
+                                self.work_ram[i + 2],
+                                self.work_ram[i + 3],
+                            ])
+                        } else {
+                            0
+                        };
                         eprintln!(
-                            "  [cmd68] ${value:02x} from pc ${:06x} f{}",
+                            "  [cmd68] ${value:02x} from pc ${:06x} ret ${ret:06x} f{}",
                             self.cpu_pc,
                             self.cycles / crate::bus::FRAME_CYCLES
                         );
