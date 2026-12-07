@@ -5,6 +5,22 @@ Dates are the day the change landed in this tree. This project ships **no game d
 ## [Unreleased]
 
 ### Fixed
+- **FM pitch was 36x too high — the "radar" sound.** ymfm's operator phase is `m_phase >> 10` with the
+  waveform indexed by `phase & 0x3FF`, so one cycle is 2^20 phase units and a note is
+  `fnum * 2^(block-1) * multiple / 2^20` cycles per sample (clock and sample rate cancel). The model
+  kept a `CLOCK / 2^20 / 4 / FM_RATE` factor, so every note played at 1.1-1.4 kHz instead of 50-350 Hz
+  and the melody became a repeating beep. FM solo now measures 390 zero crossings/s (198/52 Hz) where
+  it measured 13,241/s (1164-1350 Hz); MAME's same seconds measure 314/86/60 Hz. Pinned by
+  `ym2610::tests::fm_pitch_matches_the_opn_formula` (1 kHz register set -> 1045 Hz measured).
+- **The FM sine was a 64-step staircase**; it now interpolates between table entries.
+- **`KOF98_AUDIO_SOLO=fm|a|b|ssg`** keeps one generator in the mix — that is what attributed the
+  remaining brightness to ADPCM-A (9,461 crossings/s) rather than FM (97). `audio` also prints per-source
+  levels and the `$28` value histogram.
+
+`docs/AUDIO-RADAR.md` has the full write-up (symptom, method, numbers, and the open divergence: this
+driver keys ADPCM-A 32 times where MAME keys it 0).
+
+### Fixed
 - **Sound board aligned with the `kof98recomp` reference (`neogeorecomp/src/audio.c`) and `ymfm`.**
   The core modules here are the same code as `portable-kof98`; this brings the audio work over
   (`docs/AUDIO-FIXES.md` section 11 records the semantics):

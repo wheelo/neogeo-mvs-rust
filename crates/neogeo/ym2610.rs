@@ -178,8 +178,21 @@ impl Default for Stats {
     }
 }
 
+/// Which generator reaches the output. `All` is the real mix; the others exist so a WAV can be
+/// measured one source at a time (`KOF98_AUDIO_SOLO`, see `docs/AUDIO-RADAR.md`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Solo {
+    All,
+    Ssg,
+    Fm,
+    AdpcmA,
+    AdpcmB,
+}
+
 pub struct Ym2610 {
     pub stats: Stats,
+    /// `KOF98_AUDIO_SOLO`: keep one generator in the mix, for diagnosis only.
+    solo: Solo,
     /// Writes per (bank, register): `[bank][reg]`. Diagnostics only — it names the register a
     /// stuck driver is hammering.
     pub reg_writes: [[u64; 256]; 2],
@@ -238,6 +251,16 @@ impl Default for Ym2610 {
 
 impl Ym2610 {
     pub fn new() -> Self {
+        let solo = match std::env::var("KOF98_AUDIO_SOLO")
+            .unwrap_or_default()
+            .as_str()
+        {
+            "ssg" => Solo::Ssg,
+            "fm" => Solo::Fm,
+            "a" | "adpcm_a" => Solo::AdpcmA,
+            "b" | "adpcm_b" => Solo::AdpcmB,
+            _ => Solo::All,
+        };
         // ymfm's `adpcm_a_registers::reset`: the per-channel level/pan registers come up as `$DF`
         // (instrument level 31 = loudest, both pans on, i.e. centred). Some Neo Geo homebrew relies
         // on it, and KOF '98 never writes these six registers at all: MAME logs only `$101 = $3F`
@@ -249,6 +272,7 @@ impl Ym2610 {
         }
         Self {
             stats: Stats::default(),
+            solo,
             reg_writes: [[0; 256]; 2],
             addr: [0; 2],
             regs,
@@ -421,6 +445,18 @@ impl Ym2610 {
                             o.keyed = false;
                             o.stage = 3; // release
                         }
+                    }
+                    // `KOF98_YM_TRACE`: what the note actually is. A pitch that never changes while
+                    // MAME's does means the fnum/block writes are not reaching this channel.
+                    if on
+                        && std::env::var_os("KOF98_YM_TRACE").is_some()
+                        && self.stats.fm_keyons < 40
+                    {
+                        let c = &self.fm[ch];
+                        eprintln!(
+                            "[ym] key-on ch{ch} fnum={} block={} mult={:?} pan={:#04x}",
+                            c.fnum, c.block, c.multiple, c.pan
+                        );
                     }
                 }
             }
@@ -770,9 +806,16 @@ impl Ym2610 {
         };
         let f = c.fnum as f64;
         let block = c.block as f64;
-        // OPN: f = fnum * 2^(block-1) * clock / 2^20 / 4 for a 1x multiple at 55.5 kHz output.
-        let hz = f * 2f64.powf(block - 1.0) * (CLOCK as f64) / 1_048_576.0 / 4.0;
-        let cycles = hz * mul * detune / FM_RATE as f64;
+        // OPN phase, exactly as ymfm derives it: `fm_operator::phase()` returns `m_phase >> 10` and the
+        // waveform is indexed by `phase & 0x3FF`, so **one cycle is 2^20 phase units**. ymfm's step is
+        // `((fnum<<1) << block) >> 2`, then `* multiple` (x0.5 when the register is 0) `>> 1`, i.e.
+        // `fnum * 2^(block-1) * multiple` units per sample. In cycles per sample that is
+        // `fnum * 2^(block-1) * multiple / 2^20` — the clock and the sample rate cancel.
+        //
+        // The old formula multiplied by `CLOCK / 2^20 / 4 / FM_RATE`, which left an extra factor of
+        // 36: every FM note played 36x too high, so the music collapsed into a repeating beep
+        // ("radar") instead of a melody.
+        let cycles = f * 2f64.powf(block - 1.0) * mul * detune / 1_048_576.0;
         ((cycles * (u32::MAX as f64)) as u32).wrapping_add(0)
     }
 
@@ -1087,6 +1130,17 @@ impl Ym2610 {
             self.stats.live_adpcm_a += (mix_a != 0) as u64;
             self.stats.live_adpcm_b += (mix_b != 0) as u64;
 
+            // `KOF98_AUDIO_SOLO=fm|a|b|ssg`: keep only one generator in the mix. "Which part of this
+            // sound is wrong" is unanswerable from a summed WAV; one source at a time is a
+            // measurement. `mix_*` already holds both channels' contributions.
+            let (left, right) = match self.solo {
+                Solo::All => (left, right),
+                Solo::Ssg => (mix_ssg, mix_ssg),
+                Solo::Fm => (mix_fm, mix_fm),
+                Solo::AdpcmA => (mix_a, mix_a),
+                Solo::AdpcmB => (mix_b, mix_b),
+            };
+
             out.push(left.clamp(-32768, 32767) as i16);
             out.push(right.clamp(-32768, 32767) as i16);
             self.ticks += 1;
@@ -1097,7 +1151,7 @@ impl Ym2610 {
 
 /// Sine from a 32-bit phase, scaled to ±32767.
 fn sin_at(phase: u32) -> i32 {
-    const SINE: [i16; 65] = [
+    const SINE: [i32; 65] = [
         0, 3212, 6393, 9512, 12539, 15446, 18204, 20787, 23170, 25330, 27245, 28898, 30273, 31356,
         32138, 32610, 32767, 32610, 32138, 31356, 30273, 28898, 27245, 25330, 23170, 20787, 18204,
         15446, 12539, 9512, 6393, 3212, 0, -3212, -6393, -9512, -12539, -15446, -18204, -20787,
@@ -1105,8 +1159,14 @@ fn sin_at(phase: u32) -> i32 {
         -31356, -30273, -28898, -27245, -25330, -23170, -20787, -18204, -15446, -12539, -9512,
         -6393, -3212, 0,
     ];
-    let idx = (phase >> 26) as usize & 0x3F;
-    SINE[idx] as i32
+    // 64 table entries per cycle, linearly interpolated. A zero-order hold (the previous version)
+    // is a staircase: it puts strong energy at every multiple of 64 x the note, which is heard as a
+    // metallic buzz on top of the melody and made a 500 Hz note measure like 4 kHz.
+    let idx = ((phase >> 26) & 0x3F) as usize;
+    let frac = ((phase >> 20) & 0x3F) as i32; // 6-bit fraction between entries
+    let a = SINE[idx];
+    let b = if idx == 63 { SINE[0] } else { SINE[idx + 1] };
+    a + ((b - a) * frac) / 64
 }
 
 /// Envelope attenuation (0 = full, 1023*8+ = silence) to a gain in 0..=32768.
@@ -1262,7 +1322,7 @@ mod tests {
             reg(&mut ym, 0, 0x80 + o, 0x0F); // SL=0, RR=15
         }
         reg(&mut ym, 0, 0xA0, 0x69); // F-Num low
-        reg(&mut ym, 0, 0xA4, 0x22); // block 4, F-Num high
+        reg(&mut ym, 0, 0xA4, 0x14); // block 5, F-Num high (block 0 would be ~16 Hz)
         reg(&mut ym, 0, 0xB4, 0xC0); // pan L+R
         reg(&mut ym, 0, 0xB0, 0x07); // algorithm 7 (key on is *not* here on this chip)
                                      // `$28`: bits 0-1 = channel, bit 2 = bank, bits 4-7 = operator mask (ymfm's decode).
@@ -1276,11 +1336,73 @@ mod tests {
         assert_eq!(ym.stats.fm_keyons, 2, "key-off must not count as a key-on");
 
         let mut out = Vec::new();
-        ym.render(&[], 480, &mut out);
+        ym.render(&[], 4800, &mut out);
         assert!(
             peak(&out) > 100,
             "FM should be audible, peak {}",
             peak(&out)
+        );
+    }
+
+    #[test]
+    fn fm_pitch_matches_the_opn_formula() {
+        // One cycle is 2^20 phase units (ymfm `fm_operator::phase()` returns `m_phase >> 10`), so a
+        // note's frequency is `fnum * 2^(block-1) * multiple * 55555.6 / 2^20`. The old formula left
+        // an extra x36 on that, which transposed every note up three and a half octaves — the
+        // "radar" sound. A 1 kHz note must measure ~1 kHz.
+        let mut ym = Ym2610::new();
+        // All four operators need MULTI=1: a 0 in `$30/$34/$38/$3C` means x0.5, and one operator at
+        // half rate makes the sum sound an octave down.
+        for o in [0x30u8, 0x34, 0x38, 0x3C] {
+            reg(&mut ym, 0, o, 0x01);
+        }
+        reg(&mut ym, 0, 0x40, 0x00);
+        reg(&mut ym, 0, 0x50, 0x1F);
+        reg(&mut ym, 0, 0x60, 0x00);
+        reg(&mut ym, 0, 0x70, 0x00);
+        reg(&mut ym, 0, 0x80, 0x0F);
+        // fnum = 0x269 (617), block = 6: 617 * 2^5 / 2^20 * 55555.6 = 1046 Hz. `$A4` bits 0-1 are the
+        // top two fnum bits, bits 2-4 the block.
+        reg(&mut ym, 0, 0xA0, 0x69);
+        reg(&mut ym, 0, 0xA4, 0x1A);
+        reg(&mut ym, 0, 0xB0, 0x07);
+        reg(&mut ym, 0, 0xB4, 0xC0);
+        reg(&mut ym, 0, 0x28, 0xF0);
+        let mut out = Vec::new();
+        ym.render(&[], 9600, &mut out); // 0.2 s at 48 kHz
+        let left: Vec<i32> = out.chunks_exact(2).map(|p| p[0] as i32).collect();
+        // Skip the attack transient, then count zero crossings to estimate the fundamental.
+        let body = &left[2000..];
+        let zc = body.windows(2).filter(|w| (w[0] < 0) != (w[1] < 0)).count();
+        let hz = zc as f64 / 2.0 / (body.len() as f64 / 48_000.0);
+        eprintln!("render() -> {hz:.0} Hz");
+        // The chip's own rate, without the 55.5k -> 48k resampler.
+        let mut ym2 = Ym2610::new();
+        for o in [0x30u8, 0x34, 0x38, 0x3C] {
+            reg(&mut ym2, 0, o, 0x01);
+        }
+        reg(&mut ym2, 0, 0x40, 0x00);
+        reg(&mut ym2, 0, 0x50, 0x1F);
+        reg(&mut ym2, 0, 0x60, 0x00);
+        reg(&mut ym2, 0, 0x70, 0x00);
+        reg(&mut ym2, 0, 0x80, 0x0F);
+        reg(&mut ym2, 0, 0xA0, 0x69);
+        reg(&mut ym2, 0, 0xA4, 0x1A);
+        reg(&mut ym2, 0, 0xB0, 0x07);
+        reg(&mut ym2, 0, 0xB4, 0xC0);
+        reg(&mut ym2, 0, 0x28, 0xF0);
+        let chip = ym2.render_at(&[], 9600);
+        let cl: Vec<i32> = chip.chunks_exact(2).map(|p| p[0] as i32).collect();
+        let cbody = &cl[2500..];
+        let czc = cbody
+            .windows(2)
+            .filter(|w| (w[0] < 0) != (w[1] < 0))
+            .count();
+        let chz = czc as f64 / 2.0 / (cbody.len() as f64 / (CLOCK as f64 / 144.0));
+        eprintln!("render_at() -> {chz:.0} Hz");
+        assert!(
+            (600.0..1600.0).contains(&hz),
+            "expected a ~1 kHz tone, render() measured {hz:.0} Hz, render_at() {chz:.0} Hz"
         );
     }
 
