@@ -209,3 +209,90 @@ The chain to watch is the driver's own, not the chip's:
 All of them are printed by `KOF98_STATE_EVERY=<n>`. The question to answer next is what makes the
 68k hand a song to the driver in the first place (a command byte plus a song number), which is a
 *music-driver* question, not an audio-path one.
+
+## 8. The song chain: where "no BGM" actually stops
+
+`AUDIO-RADAR.md` and §7 end with "no song is queued (`$FA1D` stays 0)". This section maps the chain
+that is supposed to queue one, read out of the M1 (`m1.bin`, same CRC as MAME's `242-m1.m1`) and
+confirmed with the `visited` map after a 2,400-frame coin+start+A run.
+
+### 8.1 The main loop and the sequencer
+
+```
+$011D: EI
+$011E: CALL $012B        ; sequencer tick -> A
+$0121: LD ($FD18),A      ; remembered as the "current command"
+$0124: CALL $0175        ; dispatcher
+$0127: EI
+$0128: JP $011D          ; loop
+```
+
+`$012B` returns one byte per tick, from one of two rings:
+
+```
+$012B: A = (++$FDCA)                    ; a free-running counter
+       B = $FDDC ; A = $FDDB ; CP B
+       JR NZ, $0155                     ; the "write-behind" ring
+       ; equal: play from the command queue
+       while ($FD66 == $FD67) spin
+       A = $FD25[++$FD66 & $3F]         ; 64-byte command queue
+       RET
+$0155: A = $FDCB[(++$FDDB) & $0F]       ; 16-byte script ring
+       RET
+```
+
+`$0175` then dispatches: `CP $20` / `JR NC,$017C` — commands below `$20` go through the table at
+`$0D6B` (entry `A` = `$FD18`), the rest through the `$017C` handler. **Weather the song starts is
+decided by these bytes**, not by the chip.
+
+### 8.2 The piece that never runs
+
+The ring is filled by a streamer at `$2170`:
+
+```
+$2170: LD B,(HL)                  ; next byte from the script pointer
+$2178: A = $FDDC ; AND $0F ; E = A
+$2181: HL = $FDCB ; HL += E
+$2185: LD (HL),B                  ; $FDCB[$FDDC & 15] = command
+$2189: INC ($FDDC)                ; advance
+$218A: LD SP,($0C7B)              ; restore the driver's stack
+$218E: JP $1BA5                   ; back to the main loop
+```
+
+Measured after a 2,400-frame run to a match:
+
+| address | what it is | executed? |
+|---|---|---|
+| `$012B` | sequencer tick | **yes** |
+| `$0175` | dispatcher | **yes** |
+| `$1CBB` / `$1CBA` | jump-table entry into the streamer | **yes** |
+| **`$2170`** | **writes a command into `$FDCB`** | **no** |
+| `$070C` / `$071B` / `$072B` / `$0745` | ADPCM-B segment start (writes `$11 = $C0`, `$1B = level`) | **no** |
+| `$0799` | EOS consumer that chains the next segment | **no** |
+
+So the driver runs its sequencer and dispatcher, reaches the streamer's entry, and then **never
+writes a command into the ring**. With an empty (all-zero) ring every tick returns 0, which
+dispatches to `$0DD7` and plays nothing; `$FA1D` (a BGM segment is playing) therefore stays 0, and the
+ADPCM-B start routine is never entered — which is also why `$11` is never written and the ADPCM-B
+path is silent in both emulators.
+
+### 8.3 What this rules out
+
+* **Not the mixer.** With `KOF98_ADPCM_B_PAN=C0` (forcing the pan the driver would set) ADPCM-B
+  contributes only 12.6k live samples (0.6% of the run) at peak 416: there is no streamed music to
+  unmute.
+* **Not the chip model.** FM/SSG/ADPCM-A/B levels are now measured against ymfm's own formulas, and
+  the pitch has a regression test.
+* **Not the 68k→Z80 link.** 86 commands reach the driver in 2,400 frames (`$320000`, values
+  `01 03 07 09 20 21 22 7f …`), and `$0066`/`$0E20`/`$0FFE` are all reached.
+
+The next step is inside `$2170` and its caller: what should fill the script pointer before the
+streamer runs. The instrument is already in place — add the address to the `visited` probes in
+`cli.rs` (the "M1 song chain" line) and keep walking the callers.
+
+### 8.4 Correcting an earlier read of `$FD18`
+
+`$FD18` is **not** a 0..15 command id. `$0D6B` indexes `$0D7B + 2*$FD18`, but the values observed
+(`$71`, `$7F`, `$3C`, `$C4`) only take that path when the byte is below `$20`; `$0175` sends
+everything else to `$017C`. The table walk still works for the small values (`$07 → $1064`,
+`$09 → $1079`), which is what the earlier note relied on.

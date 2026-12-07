@@ -1476,6 +1476,23 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
             mvs.sound.z80.nmi_taken,
             mvs.sound.z80.iff1
         );
+        // Did the driver reach the ADPCM-B segment start? `$071B` is `LD D,$11` (pan), `$0799` the
+        // EOS consumer that chains the next segment.
+        println!(
+            "  M1 ADPCM-B chain: seg_hdr@$070C={} pan@$071B={} level@$072B={} eos@$0799={} start_seg@$0745={}",
+            mvs.sound.visited[0x070C],
+            mvs.sound.visited[0x071B],
+            mvs.sound.visited[0x072B],
+            mvs.sound.visited[0x0799],
+            mvs.sound.visited[0x0745],
+        );
+        println!(
+            "  M1 song chain: streamer@$2170={} stream_entry@$1CBB={} tick@$012B={} dispatch@$0175={}",
+            mvs.sound.visited[0x2170],
+            mvs.sound.visited[0x1CBB],
+            mvs.sound.visited[0x012B],
+            mvs.sound.visited[0x0175],
+        );
     }
     let st = mvs.sound.ym.stats;
     println!(

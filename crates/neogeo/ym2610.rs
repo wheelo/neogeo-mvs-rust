@@ -193,6 +193,8 @@ pub struct Ym2610 {
     pub stats: Stats,
     /// `KOF98_AUDIO_SOLO`: keep one generator in the mix, for diagnosis only.
     solo: Solo,
+    /// `KOF98_ADPCM_B_PAN=<hex>`: diagnostic override for the ADPCM-B pan register.
+    b_pan_override: u8,
     /// Writes per (bank, register): `[bank][reg]`. Diagnostics only — it names the register a
     /// stuck driver is hammering.
     pub reg_writes: [[u64; 256]; 2],
@@ -273,6 +275,10 @@ impl Ym2610 {
         Self {
             stats: Stats::default(),
             solo,
+            b_pan_override: std::env::var("KOF98_ADPCM_B_PAN")
+                .ok()
+                .and_then(|s| u8::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
+                .unwrap_or(0),
             reg_writes: [[0; 256]; 2],
             addr: [0; 2],
             regs,
@@ -1118,7 +1124,14 @@ impl Ym2610 {
             // ADPCM-B: every FM sample.
             {
                 let v = self.adpcm_b_step(adpcm_rom);
-                let pan = self.adpcm_b_regs[0x01];
+                // `KOF98_ADPCM_B_PAN=<hex>`: diagnostic. KOF '98 never writes `$11` (pan) and ymfm
+                // resets it to 0, which is silence — so this says whether the streamed audio that the
+                // driver is already producing would be audible with a pan.
+                let pan = if self.b_pan_override != 0 {
+                    self.b_pan_override
+                } else {
+                    self.adpcm_b_regs[0x01]
+                };
                 if pan & 0x80 != 0 {
                     left += v;
                     mix_b += v;

@@ -4,6 +4,21 @@ Dates are the day the change landed in this tree. This project ships **no game d
 
 ## [Unreleased]
 
+### Added
+- **Song-chain probes.** The `audio` summary now prints `M1 song chain: streamer@$2170 … entry@$1CBB …
+  tick@$012B … dispatch@$0175` and `M1 ADPCM-B chain: seg_hdr@$070C pan@$071B level@$072B eos@$0799
+  start_seg@$0745`, so the point where the music chain stalls is one line of output.
+
+### Findings (measured, 2,400 frames to a match)
+- The driver runs its sequencer (`$012B`), dispatcher (`$0175`) and reaches the streamer's jump-table
+  entry (`$1CBB`/`$1CBA`), but **never executes `$2170`** — the routine that writes a command into the
+  16-byte script ring `$FDCB` (`LD ($FDCB[$FDDC&15]),B`). With an empty ring every tick returns 0,
+  nothing plays, and `$FA1D` stays 0; the ADPCM-B segment routine is never entered, so `$11` (pan) is
+  never written either. `KOF98_ADPCM_B_PAN=C0` adds only 0.6% live samples, so the muted pan is not
+  hiding any streamed music.
+- `$FD18` is not a 0..15 command id: `$0175` routes any byte `>= $20` to `$017C`, not to the `$0D6B`
+  table. `docs/AUDIO-EVENTS.md` §8 has the full map.
+
 ### Fixed
 - **`RETN` restored a stale interrupt state after an NMI.** The Z80 saves `IFF1` into `IFF2` and clears
   `IFF1` when it takes an NMI; the core cleared `IFF1` without saving it, so `RETN` (`iff1 = iff2`) could
