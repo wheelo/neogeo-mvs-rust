@@ -4,6 +4,17 @@ Dates are the day the change landed in this tree. This project ships **no game d
 
 ## [Unreleased]
 
+### Findings (a 101-second run)
+- **Timeline**: re-entries at 224/402; song `$7F` starts at 1166 and is killed by the re-entry at 1201;
+  song `$0071` requested 1421-1721 (the audible music); SFX every 30 frames from 2145; a live match
+  2500-5000 (timer 53 → 03); at **5184** the round ends and `$0065` (a song) is enqueued.
+- **The match is silent**: audio exists only in seconds 7-24 of the WAV; from 24 s on the mix is exactly
+  zero, including the SFX the queue delivers. The queue does drain (wi == ri at 5180/5400/5599), so
+  `$0065` reached the Z80, but the loader start counter stays 1 and `$FD19` ends at `$18`.
+- **Next**: what the driver needs after a `$03` re-entry — `$0FFE` → `JP $0000` → `$00B0` clears
+  `$F800..$FDDD`; a before/after RAM diff shows the initialisation still missing.
+  `docs/AUDIO-EVENTS.md` §18.
+
 ### Added
 - The sound-queue probes cover the whole 128-byte ring (`$10D938-$10D9CF`) and print the enqueuing
   routine's return address.

@@ -854,3 +854,43 @@ start. The queue's own vocabulary is fixed by the table at `$0A9BCE` (`[10] = $0
 builds `$1Axx`/`$1Dxx` dynamically for effects), so the song id must be enqueued by whatever runs the
 stage load — that routine is where to look next, with `KOF98_CMD_TRACE` printing every word and its
 frame.
+
+## 18. A long run: the match itself is silent, and the post-round song does not start
+
+Extending the run to 6,000 frames (101 s) changes the picture again, so it is worth writing down
+exactly what happens.
+
+### 18.1 Timeline of a whole session
+
+| frames | what |
+|---|---|
+| 224 / 402 | boot / coin: driver re-entry |
+| **1166** | song `$7F` starts (attract) |
+| **1201** | **driver re-entry** (`$03`) — wipes `$F800..$FDDD`, killing that song |
+| 1421-1721 | song `$0071` requested eight times; this is the audible music |
+| 2145-2385 | SFX every 30 frames (`$1a1e`, `$1dae`) as the match begins |
+| **2500-5000** | **a live match** (`inmatch = 1a`, round timer 53 → 03) |
+| **5184** | round timer reaches 0; the game enqueues **`$0065`** (a song) |
+| 5500 | `inmatch` 1a → 01: the round is over |
+
+### 18.2 Measurements
+
+* **Audio is present only in seconds 7-24** of the 101-second run (per-second peak scan of the WAV);
+  from 24 s to the end the mix is *exactly* zero. So the whole match (42-84 s) is silent, including the
+  SFX the queue is delivering.
+* **The queue does drain**: work-RAM snapshots at frames 5180, 5400 and 5599 all show write index ==
+  read index, so every entry the game enqueued was sent to the Z80, `$0065` included.
+* **The loader starts only once** in the whole run (`start 1`, `no_entry 1`), and `$FD19` ends at
+  `$18`; so `$0065` was delivered but did not reach `$0AC0`.
+
+### 18.3 What that points at
+
+The driver's state is wiped by the `$03` re-entry at frame 1201 and is then never rebuilt into a state
+that can play anything: the SFX commands that follow are delivered and decoded (§17) but produce no
+audio, and the song enqueued at 5184 does not reach the loader.
+
+So the most useful next step is no longer "find where a song is requested" — it is **what the driver
+needs after a `$03` re-entry**: the re-entry runs `$0FFE` → `JP $0000` → `$00B0`, which clears
+`$F800..$FDDD` and re-initialises. Comparing the driver's RAM right after that clear with the state it
+had before the wipe (a `KOF98_SNAP_AT` diff of `$F800-$FFFF` is enough) will show which initialisation
+the model is missing — that is what leaves every later command silent.
