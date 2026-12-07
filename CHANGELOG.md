@@ -21,6 +21,14 @@ Dates are the day the change landed in this tree. This project ships **no game d
   with `IN A,($08)` and reads `$F000`; it fails on the old code and passes on the new.
 - `scripts/mame-audio-compare.lua` (inject the game's input curve into a local MAME and record its mixer)
   and `scripts/audio-envelope-compare.py` (RMS-envelope comparison). Same harness as `portable-kof98`.
+- `scripts/ymfm_ref.cpp` — a harness built against MAME's vendored `ymfm` that dumps the YM2610's raw FM
+  output for a `w/g` register sequence (the sample-level oracle for closing the FM gap).
+
+### Findings (single keyed FM channel)
+- Both chips produce the same peak (16336, so our output scale matches ymfm's `>>1`/`clamp16`) but the
+  waveforms are essentially uncorrelated (**r ≈ 0.01**) — the gap is the synthesis (direct-sine vs ymfm's
+  4.8 log-sine table, f64 vs integer phase step). The exact port is specified in `docs/AUDIO-FIXES.md`.
+  (The `ym2610` constructor masks channels `0x36` by default; the harness passes `0x3f`.)
 
 ### Findings (MAME 0.289 audio comparison)
 - Both emulators play audio continuously from a few seconds in and enter the match at ~frame 2040
