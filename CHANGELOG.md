@@ -5,6 +5,20 @@ Dates are the day the change landed in this tree. This project ships **no game d
 ## [Unreleased]
 
 ### Added
+- The sound-queue probes cover the whole 128-byte ring (`$10D938-$10D9CF`) and print the enqueuing
+  routine's return address.
+
+### Findings
+- **Driver re-entries are not periodic**: `$0301` at frames 224, 402, 1153 and 1201 (boot/coin/start and
+  once after start). Each wipes the driver (`$0FFE` → `JP $0000` → the `$F800..$FDDD` `LDIR`), which is
+  what kills the song started at frame 1166.
+- **The song is requested before the match**: `$0071` at frames 1421/1451/1481/1511/1690/1691/1709/1721
+  (the attract/how-to-play music, audible).
+- **During the match only SFX are queued**: `$1a1e` / `$1dae` every 30 frames from 2145 to 2385. The
+  missing match BGM is the game not asking for it; the audio path is complete.
+  `docs/AUDIO-EVENTS.md` §17.
+
+### Added
 - `KOF98_CMD_TRACE` also logs the sound queue: `[queue]` for the index writes and `[queue16]` for the
   16-bit entries at `$10D940`.
 

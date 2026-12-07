@@ -742,7 +742,7 @@ impl Bus for Mvs {
     fn write8(&mut self, addr: u32, value: u8) {
         // `KOF98_CMD_TRACE`: who advances the sound queue's write index? `$10D938` is the write
         // index, `$10D939` the read index, the queue itself is `$10D940` (`$7A46` drains it).
-        if (0x10D938..=0x10D94F).contains(&addr) && std::env::var_os("KOF98_CMD_TRACE").is_some() {
+        if (0x10D938..=0x10D9CF).contains(&addr) && std::env::var_os("KOF98_CMD_TRACE").is_some() {
             eprintln!(
                 "  [queue] ${addr:06x} = {value:#04x} from pc ${:06x} f{}",
                 self.cpu_pc,
@@ -839,8 +839,21 @@ impl Bus for Mvs {
         // and the M1's `$7A46` drains it a byte at a time, so each entry is a command plus a
         // parameter.
         if (0x10D938..=0x10D94F).contains(&addr) && std::env::var_os("KOF98_CMD_TRACE").is_some() {
+            // The return address on the 68k stack names the routine that enqueued the entry.
+            let sp = self.cpu_sp as usize;
+            let ret = if (0x100_000..0x110_000).contains(&sp) {
+                let i = sp - 0x100_000;
+                u32::from_be_bytes([
+                    self.work_ram[i],
+                    self.work_ram[i + 1],
+                    self.work_ram[i + 2],
+                    self.work_ram[i + 3],
+                ])
+            } else {
+                0
+            };
             eprintln!(
-                "  [queue16] ${addr:06x} = {value:#06x} from pc ${:06x} f{}",
+                "  [queue16] ${addr:06x} = {value:#06x} from pc ${:06x} ret ${ret:06x} f{}",
                 self.cpu_pc,
                 self.cycles / FRAME_CYCLES
             );

@@ -821,3 +821,36 @@ because the reply it expects never arrives in the form it wants, and the reset i
 
 Instruments: `KOF98_CMD_TRACE` now also logs the queue's index writes and word writes (`[queue]`,
 `[queue16]`), and `[snd]` prints the reply byte.
+
+## 17. The command timeline: music before the match, only sound effects during it
+
+With the queue's 16-bit entries properly decoded (§16) the whole command stream can be placed on a
+timeline. Over a 2,400-frame coin+start+A run:
+
+| word | frames | meaning |
+|---|---|---|
+| `$0301` | 224, 402, 1153, 1201 (twice each) | driver **re-entry** (`$03`): boot, coin, start, and once right after start |
+| `$0071` | 1421, 1451, 1481, 1511, 1690, 1691, 1709, 1721 | **song** (`$71` = loader index `$11` → `$789E`) — the attract/how-to-play phase |
+| `$1a1e`, `$1dae` | 2145 … 2385, every 30 frames | **sound effects** (`$1A`/`$1D` + parameter) — the match phase |
+| `$0009`, `$0007`, `$0020` | scattered | mode / timer |
+
+So the picture is now exact:
+
+* the re-entries are **not periodic** — they happen at boot, coin, start and once after start, which is
+  ordinary "re-initialise the sound driver at a game event" behaviour, and each one does wipe the
+  driver state (`$0FFE` ends in `JP $0000` → the `$F800..$FDDD` `LDIR` clear);
+* the **song is requested before the match** (`$71` eight times between frames 1421 and 1721) and the
+  loader starts it — this is the music that can be heard in the attract/menu, and it is what the
+  re-entry at 1201 interrupts;
+* once a match is running (frame 2200 onward) the queue carries **only SFX**, never a song word.
+
+### 17.1 What that means
+
+The audio path is complete and measured: queue → M1 driver → YM2610 (FM with ymfm's envelope, ADPCM-A
+voices, SSG) → mix. The missing match BGM is therefore **the game not asking for it** in this run.
+
+The next question is a 68k one, and it is narrow: what makes KOF '98 choose a stage song at match
+start. The queue's own vocabulary is fixed by the table at `$0A9BCE` (`[10] = $007F`, and the game
+builds `$1Axx`/`$1Dxx` dynamically for effects), so the song id must be enqueued by whatever runs the
+stage load — that routine is where to look next, with `KOF98_CMD_TRACE` printing every word and its
+frame.
