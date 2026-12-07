@@ -761,3 +761,63 @@ accounted for.
 
 Numbers from a 2,400-frame coin+start+A run: FM peak 11,190 (313,426 live samples), ADPCM-A peak
 14,600, mix peak 7,850, rms 599; tests 98/98 and `selftest` 24/24.
+
+## 16. The queue carries 16-bit entries, and the song *is* requested
+
+§13 read the wire bytes and concluded "the game only asks for SFX". That was wrong: the queue holds
+**words**, and the drain splits them.
+
+### 16.1 The queue, read straight out of work RAM
+
+`KOF98_SNAP_AT=2399` dumps work RAM; `$10D938` is the queue's header:
+
+```
+$10D938: 7c 78   write index $7C, read index $78   (4 entries pending)
+$10D93A: 00 35   (a word of scratch)
+$10D940: 03 01 01 01 01 01 00 07
+$10D948: 00 20 00 22 00 7f 03 01
+$10D950: 01 01 01 01 01 00 07 00 09
+```
+
+So `$10D940` is a ring of **16-bit entries**, the writer (`$7AB6`, `MOVE.W`) stores a word and the
+write index advances by 2, while the drain `$7A46` reads it **one byte at a time**:
+
+```
+$7A5A: D0 = (A0,D0.W)    ; one byte
+$7A5E: BEQ $7A4C         ; $00 is skipped
+$7A60: CMPI.B #1,D0
+$7A64: BEQ $7A6C         ; $01 is skipped
+$7A66: MOVE.B D0,$00320000
+```
+
+That is why the wire shows `$1A/$1E/$1D/$AE` for a word pair like `$1A1E` and `$1DAE`: those are the
+low bytes of `$xx1A`-style words, and every `$00`/`$01` byte is dropped on the way out.
+
+### 16.2 What is really in the queue
+
+The dump above contains `$0003`, `$0101`, `$0101`, `$0007`, `$0020`, `$0022`, **`$007F`**, `$0301`,
+`$0101`, `$0101`, `$0007`, `$0009`. Decoded with the M1's own tables:
+
+| entry | low byte | route |
+|---|---|---|
+| `$0003` | `$03` | `$0DC9` — **re-enter the driver at `$0FFE`** |
+| `$0007` | `$07` | `$1064` (timer/mode) |
+| `$0020`, `$0022` | `$20`, `$22` | action 2 (`$01A4`) |
+| **`$007F`** | **`$7F`** | **action 5 — the song loader** |
+| `$0301`, `$0009` | `$03`, `$09` | driver re-entry / `$1079` |
+| `$0101` | — | both bytes are `$01`, so the drain sends nothing |
+
+So the game **does** ask for the song (`$7F`), which is consistent with the loader starting five times
+(§12). It is also sending `$03` — a driver **re-entry** — repeatedly, and §12 measured that the M1's
+reset path runs `LD BC,$05DD / LDIR` over its own state, which zeroes `$FD0A` ("a song is playing").
+So the song starts and is then wiped by the next re-entry.
+
+### 16.3 The next question, sharply stated
+
+Every ~30 frames the queue carries `$0003` (driver re-entry). That is not something a working handshake
+should do; the 68k reads the driver's reply about `860,000` times in a run, so the handshake traffic is
+enormous. The next step is to check what the 68k is waiting for: it resets the driver, presumably
+because the reply it expects never arrives in the form it wants, and the reset in turn kills the song.
+
+Instruments: `KOF98_CMD_TRACE` now also logs the queue's index writes and word writes (`[queue]`,
+`[queue16]`), and `[snd]` prints the reply byte.
