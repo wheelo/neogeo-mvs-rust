@@ -104,6 +104,11 @@ struct Op {
     eg_rate: [u32; 4],
     /// Cached sustain attenuation (ymfm `m_cache.eg_sustain`).
     eg_sustain: u32,
+    /// Cached ymfm `opdata_cache` values (recomputed by `cache_operator` on key-on / register change).
+    phase_step: u32,
+    total_level: u32,
+    cached_detune: i32,
+    cached_multiple: u32,
 }
 
 impl Default for Op {
@@ -115,6 +120,10 @@ impl Default for Op {
             env: 0x3ff,
             eg_rate: [0; 4],
             eg_sustain: 0,
+            phase_step: 0,
+            total_level: 0,
+            cached_detune: 0,
+            cached_multiple: 1,
         }
     }
 }
@@ -146,6 +155,9 @@ struct FmChannel {
     pan: u8,
     /// Key state, so `$28` edges only fire once per transition (the register is written often).
     keyed: bool,
+    /// ymfm `m_feedback[2]` / `m_feedback_in`: operator-1 self-feedback history across samples.
+    fb_hist: [i32; 2],
+    fb_in: i32,
 }
 
 /// How often the driver touched each part of the chip. "No sound" is answered by these numbers:
@@ -265,6 +277,9 @@ pub struct Ym2610 {
     /// (`ymfm_set_busy_end`). The old code reported the IRQ line there instead, so the driver always
     /// read `$81` where MAME reads `$00`/`$01`, and took a different branch.
     busy_until: u64,
+    /// Set on any FM register write; the cache is rebuilt at the start of the next render (ymfm's
+    /// `m_modified_channels`).
+    fm_modified: bool,
 }
 
 impl Default for Ym2610 {
@@ -298,6 +313,7 @@ impl Ym2610 {
             stats: Stats::default(),
             solo,
             env_counter: 0,
+            fm_modified: false,
             b_pan_override: std::env::var("KOF98_ADPCM_B_PAN")
                 .ok()
                 .and_then(|s| u8::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
@@ -465,7 +481,8 @@ impl Ym2610 {
                     let ch = ch_low + (((value >> 2) & 1) as usize) * 3;
                     // ymfm re-caches the operator data on key-on (`prepare`/`cache_operator_data`),
                     // which is what fills `eg_rate`/`eg_sustain` for the envelope.
-                    self.cache_rates(ch);
+                    self.cache_operator(ch);
+                    self.fm_modified = true;
                     let mask = (value >> 4) & 0x0F;
                     let on = mask != 0;
                     if on != self.fm[ch].keyed {
@@ -479,7 +496,7 @@ impl Ym2610 {
                             o.keyed = true;
                             o.state = 0; // ymfm `start_attack`
                             o.phase = 0; // ymfm resets the phase on a key-on
-                            // A rate of 62/63 jumps the attenuation to 0 immediately.
+                                         // A rate of 62/63 jumps the attenuation to 0 immediately.
                             if o.eg_rate[0] >= 62 {
                                 o.env = 0;
                             }
@@ -767,6 +784,7 @@ impl Ym2610 {
         if !(0x30..=0xBF).contains(&reg) {
             return;
         }
+        self.fm_modified = true;
         let base = bank * 3;
         let ops_block = |base_reg: usize| -> Option<(usize, usize)> {
             if !(base_reg..base_reg + 0x10).contains(&reg) {
@@ -808,12 +826,18 @@ impl Ym2610 {
         match reg {
             0xA0..=0xA2 => {
                 let ch = base + (reg - 0xA0);
+                // ymfm packs `block_freq = (($A4 & 0x3f) << 8) | $A0`, so fnum is 11 bits and its
+                // low 8 come from $A0.
                 self.fm[ch].fnum = (self.fm[ch].fnum & 0x0700) | value as u16;
             }
             0xA4..=0xA6 => {
                 let ch = base + (reg - 0xA4);
-                self.fm[ch].block = (value >> 2) & 7;
-                self.fm[ch].fnum = (self.fm[ch].fnum & 0x00FF) | (((value & 3) as u16) << 8);
+                // $A4 bits 0-2 are fnum bits 8-10; bits 3-5 are the 3-bit block (ymfm `ch_block_freq`).
+                // (This is not the datasheet's bits 2-4 / 0-1 packing — using that put every note an
+                // octave or two off, and was the last FM pitch discrepancy against ymfm.)
+                let v = value as u16;
+                self.fm[ch].block = ((v >> 3) & 7) as u8;
+                self.fm[ch].fnum = (self.fm[ch].fnum & 0x00FF) | ((v & 0x07) << 8);
             }
             0xB0..=0xB2 => {
                 // Feedback and algorithm. Key on/off is *not* here on this chip: it is the `$28-$2A`
@@ -832,67 +856,74 @@ impl Ym2610 {
 
     // ---------------------------------------------------------------- synthesis
 
-    /// Phase step for an operator: the OPN formula, `fnum * 2^block` scaled into a 32-bit phase.
-    fn op_step(&self, ch: usize, op: usize) -> u32 {
-        let c = &self.fm[ch];
-        let mul = if c.multiple[op] == 0 {
-            0.5
-        } else {
-            c.multiple[op] as f64
-        };
-        let detune = match c.detune[op] & 7 {
-            0 => 1.0,
-            1 => 1.0 + 0.0078,
-            2 => 1.0 + 0.0156,
-            3 => 1.0 + 0.0234,
-            4 => 1.0 - 0.0078,
-            5 => 1.0 - 0.0156,
-            6 => 1.0 - 0.0234,
-            _ => 1.0,
-        };
-        let f = c.fnum as f64;
-        let block = c.block as f64;
-        // OPN phase, exactly as ymfm derives it: `fm_operator::phase()` returns `m_phase >> 10` and the
-        // waveform is indexed by `phase & 0x3FF`, so **one cycle is 2^20 phase units**. ymfm's step is
-        // `((fnum<<1) << block) >> 2`, then `* multiple` (x0.5 when the register is 0) `>> 1`, i.e.
-        // `fnum * 2^(block-1) * multiple` units per sample. In cycles per sample that is
-        // `fnum * 2^(block-1) * multiple / 2^20` — the clock and the sample rate cancel.
-        //
-        // The old formula multiplied by `CLOCK / 2^20 / 4 / FM_RATE`, which left an extra factor of
-        // 36: every FM note played 36x too high, so the music collapsed into a repeating beep
-        // ("radar") instead of a melody.
-        let cycles = f * 2f64.powf(block - 1.0) * mul * detune / 1_048_576.0;
-        ((cycles * (u32::MAX as f64)) as u32).wrapping_add(0)
+    /// ymfm `abs_sin_attenuation`: 4.8 log-sine of one quarter wave, mirrored for the second
+    /// quarter when bit 8 is set (a value 0..=0x7fff, no sign).
+    fn abs_sin_attenuation(input: u32) -> u16 {
+        let mut i = input;
+        if i & 0x100 != 0 {
+            i = !i;
+        }
+        S_SIN_TABLE[(i & 0xff) as usize]
     }
 
-    /// ymfm `cache_operator_data`: the 5-bit key code and the four effective EG rates.
-    fn cache_rates(&mut self, ch: usize) {
+    /// ymfm's 1024-entry waveform: `abs_sin_attenuation(i)` with the sign of the second half in bit 15.
+    fn waveform_at(index: u32) -> u32 {
+        (Self::abs_sin_attenuation(index) as u32) | (((index >> 9) & 1) << 15)
+    }
+
+    /// ymfm `cache_operator_data`: fill each operator's cached phase step, levels and EG rates.
+    /// Called on key-on and after any register that feeds the cache is written.
+    fn cache_operator(&mut self, ch: usize) {
         let c = self.fm[ch];
-        let block_freq = ((c.block as u32) << 11) | c.fnum as u32;
-        // keycode = top 4 bits shifted up, plus the magic bit from the next 4 (ymfm's 0xfe80 table).
-        let keycode = (((block_freq >> 10) & 0xF) << 1) | ((0xfe80u32 >> ((block_freq >> 7) & 0xF)) & 1);
+        let block_freq = ((c.block as u32) << 11) | (c.fnum as u32 & 0x7FF);
+        // 5-bit keycode: top 4 bits of block/fnum, plus the "gappy" mix bit from 0xfe80.
+        let keycode =
+            (((block_freq >> 10) & 0xF) << 1) | ((0xfe80u32 >> ((block_freq >> 7) & 0xF)) & 1);
+        // `compute_phase_step` with no LFO: (fnum<<block)>>2, plus detune, clamp 17 bits, *multiple>>1.
+        let fnum = (block_freq & 0x7FF) << 1;
+        let block = (block_freq >> 11) & 7;
+        let base_step = (fnum << block) >> 2;
         for op in 0..4 {
-            let ksr = c.ksr[op] as u32 ^ 3;
-            let ksrval = keycode >> ksr;
-            // `effective_rate`: a raw rate of 0 means "never", otherwise add KSR and clamp to 63.
-            let eff = |raw: u32| -> u32 {
-                if raw == 0 { 0 } else { (raw + ksrval).min(63) }
+            let d = c.detune[op] as i32 & 7;
+            let adj = S_DETUNE[keycode as usize][(d & 3) as usize];
+            let detune = if d & 4 != 0 { -adj } else { adj };
+            let multiple = {
+                let m = (c.multiple[op] as u32) * 2;
+                if m == 0 {
+                    1
+                } else {
+                    m
+                }
             };
-            // Sustain level: 4 bits, where 15 effectively means 31 (ymfm's `eg_sustain`).
-            let mut sl = c.sl[op] as u32;
-            sl |= (sl + 1) & 0x10;
+            let ps = base_step.wrapping_add(detune as u32) & 0x1ffff;
+            let ps = ps.wrapping_mul(multiple) >> 1;
+            let total_level = (c.tl[op] as u32) << 3;
+            let mut eg_sustain = c.sl[op] as u32;
+            eg_sustain |= (eg_sustain + 1) & 0x10;
+            eg_sustain <<= 5;
+            let ksrval = keycode >> (c.ksr[op] as u32 ^ 3);
+            let eff = |raw: u32| -> u32 {
+                if raw == 0 {
+                    0
+                } else {
+                    (raw + ksrval).min(63)
+                }
+            };
             let o = &mut self.fm[ch].ops[op];
+            o.phase_step = ps;
+            o.cached_detune = detune;
+            o.cached_multiple = multiple;
+            o.total_level = total_level;
+            o.eg_sustain = eg_sustain;
             o.eg_rate[0] = eff((c.ar[op] as u32) * 2);
             o.eg_rate[1] = eff((c.dr[op] as u32) * 2);
             o.eg_rate[2] = eff((c.sr[op] as u32) * 2);
             o.eg_rate[3] = eff((c.rr[op] as u32) * 4 + 2);
-            o.eg_sustain = sl << 5;
         }
     }
 
-    /// ymfm `clock_envelope`: advance one operator's EG by one EG clock.
+    /// ymfm `clock_envelope`: advance one EG. `env_counter` is already `m_env_counter >> 2`.
     fn clock_envelope(&mut self, ch: usize, op: usize, env_counter: u32) {
-        // attack -> decay, then decay -> sustain (the order matters when SL is 0).
         {
             let o = &mut self.fm[ch].ops[op];
             if o.state == 0 && o.env == 0 {
@@ -902,106 +933,88 @@ impl Ym2610 {
                 o.state = 2;
             }
         }
-        let state = self.fm[ch].ops[op].state;
-        let rate = self.fm[ch].ops[op].eg_rate[state as usize];
-        // The rate's top 4 bits shift the counter so its low 11 bits are the fraction.
+        let o = &mut self.fm[ch].ops[op];
+        let state = o.state as usize;
+        let rate = o.eg_rate[state];
         let rate_shift = rate >> 2;
-        let counter = env_counter.wrapping_shl(rate_shift);
+        let counter = env_counter << rate_shift;
         if counter & 0x7FF != 0 {
             return;
         }
-        let shift = if rate_shift <= 11 { 11 } else { rate_shift };
-        let index = (counter >> shift) & 7;
+        let index = (counter >> if rate_shift <= 11 { 11 } else { rate_shift }) & 7;
         let increment = attenuation_increment(rate, index);
-        let o = &mut self.fm[ch].ops[op];
         if state == 0 {
-            // Attack: `env += (~env * increment) >> 4`. In ymfm `m_env_attenuation` is 16-bit and is
-            // promoted to int for the `~`, so `~env` is **-(env + 1)**: the attenuation *decreases*
-            // exponentially. (Reading it as `0x3ff - env` inverts the direction and the note fades
-            // out instead of in.)
             if rate < 62 {
                 let env = o.env as i32;
                 let step = ((-(env + 1)) * increment as i32) >> 4;
                 o.env = (env + step).clamp(0, 0x3FF) as u32;
             }
         } else {
-            o.env = o.env.saturating_add(increment);
-            if o.env >= 0x400 {
-                o.env = 0x3FF;
-            }
+            o.env = (o.env + increment).min(0x3FF);
         }
     }
 
-    /// ymfm `envelope_attenuation`: the envelope plus total level, clamped to 0x3ff.
+    /// ymfm `envelope_attenuation`: the envelope (EG shift 0) plus total level, clamped to 0x3ff.
+    /// No SSG-EG and no LFO AM on this path.
     fn envelope_attenuation(&self, ch: usize, op: usize) -> u32 {
         let o = &self.fm[ch].ops[op];
-        (o.env + (self.fm[ch].tl[op] as u32) * 8).min(0x3FF)
+        (o.env + o.total_level).min(0x3FF)
     }
 
-    /// One FM sample for `ch`, in 0..=32767 units before panning.
-    fn fm_channel(&mut self, ch: usize) -> i32 {
+    /// ymfm `compute_volume`: log-sine waveform + envelope attenuation, converted to a 13-bit signed
+    /// volume (`attenuation_to_volume`) with the sign from bit 15 of the waveform entry.
+    fn compute_volume(&self, ch: usize, op: usize, phase: i32) -> i32 {
+        let o = &self.fm[ch].ops[op];
+        if o.env > 0x380 {
+            return 0;
+        }
+        let sin = Self::waveform_at((phase as u32) & 0x3FF);
+        let env_atten = self.envelope_attenuation(ch, op) << 2;
+        let result = attenuation_to_volume((sin & 0x7fff) + env_atten) as i32;
+        if sin & 0x8000 != 0 {
+            -result
+        } else {
+            result
+        }
+    }
+
+    /// ymfm `fm_channel::output_4op`: combine the four operators per the algorithm, `rshift` applied.
+    fn fm_channel_out(&mut self, ch: usize, rshift: u32, clipmax: i32) -> i32 {
+        let fb = self.fm[ch].feedback as u32;
+        let mut opmod = 0i32;
+        if fb != 0 {
+            opmod = (self.fm[ch].fb_hist[0] + self.fm[ch].fb_hist[1]) >> (10 - fb);
+        }
         let alg = (self.fm[ch].algorithm & 7) as usize;
-        let mut out = [0i32; 4];
-        let mut mod_in = [0i32; 4];
-        // Operator 1 is the last in the chain for algorithms 0-3, so walk 4 -> 1.
-        for op in (0..4).rev() {
-            let step = self.op_step(ch, op);
-            {
-                let o = &mut self.fm[ch].ops[op];
-                let add = mod_in[op] as i64;
-                o.phase = (o.phase as i64 + step as i64 + add * 64) as u32;
-            }
-            let phase = self.fm[ch].ops[op].phase;
-            let s = sin_at(phase);
-            // ymfm applies the envelope as attenuation in the log domain; a linear sine times the
-            // exponential volume is the same thing up to quantisation, and keeps `sin_at` as is.
-            let amp = attenuation_to_volume(self.envelope_attenuation(ch, op) << 2) as i32;
-            let v = (s * amp) >> 15;
-            out[op] = v;
-            // Modulation routing (op4 is the last operator, so we walk 4 -> 1):
-            //   0: 1->2->3->4            1: (1+2)->3->4
-            //   2: 1->4, (2->3)->4       3: 1->2, 3->4
-            //   4..7: additive mixes, with 1->2 for 4/5.
-            match alg {
-                0 => match op {
-                    3 => mod_in[2] += v,
-                    2 => mod_in[1] += v,
-                    1 => mod_in[0] += v,
-                    _ => {}
-                },
-                1 => match op {
-                    3 => mod_in[2] += v,
-                    2 | 1 => mod_in[1] += v,
-                    _ => {}
-                },
-                2 => match op {
-                    3 => mod_in[0] += v,
-                    2 => mod_in[1] += v,
-                    1 => mod_in[1] += v,
-                    _ => {}
-                },
-                3 => match op {
-                    3 => mod_in[1] += v,
-                    1 => mod_in[0] += v,
-                    _ => {}
-                },
-                4 | 5 => {
-                    if op == 1 {
-                        mod_in[0] += v;
-                    }
-                }
-                _ => {}
-            }
+        let ops = ALGORITHM_OPS[alg];
+        let p1 = (self.fm[ch].ops[0].phase >> 10) as i32 + opmod;
+        let op1 = self.compute_volume(ch, 0, p1);
+        self.fm[ch].fb_in = op1;
+        if self.fm[ch].pan & 0xC0 == 0 {
+            return 0;
         }
-        match alg {
-            0 => out[3],
-            1 | 2 => out[3] + out[2],
-            3 => out[3] + out[2],
-            4 => out[3] + out[2] + out[1],
-            5 => out[3] + out[2] + out[1],
-            6 => out[3] + out[2] + out[1],
-            _ => out[0] + out[1] + out[2] + out[3],
+        let mut opout = [0i32; 8];
+        opout[1] = op1;
+        let p2 = (self.fm[ch].ops[1].phase >> 10) as i32 + (opout[(ops & 1) as usize] >> 1);
+        opout[2] = self.compute_volume(ch, 1, p2);
+        opout[5] = opout[1] + opout[2];
+        let p3 = (self.fm[ch].ops[2].phase >> 10) as i32 + (opout[((ops >> 1) & 7) as usize] >> 1);
+        opout[3] = self.compute_volume(ch, 2, p3);
+        opout[6] = opout[1] + opout[3];
+        opout[7] = opout[2] + opout[3];
+        let p4 = (self.fm[ch].ops[3].phase >> 10) as i32 + (opout[((ops >> 4) & 7) as usize] >> 1);
+        let mut result = self.compute_volume(ch, 3, p4) >> rshift;
+        let clipmin = -clipmax - 1;
+        if (ops >> 7) & 1 != 0 {
+            result = (result + (opout[1] >> rshift)).clamp(clipmin, clipmax);
         }
+        if (ops >> 8) & 1 != 0 {
+            result = (result + (opout[2] >> rshift)).clamp(clipmin, clipmax);
+        }
+        if (ops >> 9) & 1 != 0 {
+            result = (result + (opout[3] >> rshift)).clamp(clipmin, clipmax);
+        }
+        result
     }
 
     /// One ADPCM-A sample for `ch`, 12-bit signed.
@@ -1102,6 +1115,14 @@ impl Ym2610 {
 
     /// Render `frames` stereo samples at the chip's own rate.
     pub fn render_at(&mut self, adpcm_rom: &[u8], frames: usize) -> Vec<i16> {
+        // ymfm re-caches every channel after a register write (`m_modified_channels`); do it once
+        // before rendering this batch (writes happen between render calls).
+        if self.fm_modified {
+            for ch in 0..6 {
+                self.cache_operator(ch);
+            }
+            self.fm_modified = false;
+        }
         let samples_needed =
             (frames as f64 * FM_RATE as f64 / crate::audio::SAMPLE_RATE as f64).ceil() as usize + 2;
         let mut out = Vec::with_capacity(samples_needed * 2);
@@ -1140,27 +1161,29 @@ impl Ym2610 {
             }
 
             // Envelope clock: ymfm advances `m_env_counter`, skipping the value whose low two bits
-            // are 3, so the EG runs at 1/3 of the sample rate.
+            // are 3, so the EG runs at 1/3 of the sample rate (the divider is `EG_CLOCK_DIVIDER`).
             self.env_counter = self.env_counter.wrapping_add(1);
             if self.env_counter & 3 == 3 {
                 self.env_counter = self.env_counter.wrapping_add(1);
             }
+            // FM: clock every channel exactly as ymfm's `fm_engine_base::clock` +
+            // `fm_channel::clock` + `fm_operator::clock`: shift the operator-1 feedback history, then
+            // for each operator clock the envelope (only when the EG divider fires) and the phase.
             for ch in 0..6 {
+                self.fm[ch].fb_hist[0] = self.fm[ch].fb_hist[1];
+                self.fm[ch].fb_hist[1] = self.fm[ch].fb_in;
                 for op in 0..4 {
-                    self.clock_envelope(ch, op, self.env_counter);
+                    if self.env_counter & 3 == 0 {
+                        self.clock_envelope(ch, op, self.env_counter >> 2);
+                    }
+                    let ps = self.fm[ch].ops[op].phase_step;
+                    self.fm[ch].ops[op].phase = self.fm[ch].ops[op].phase.wrapping_add(ps);
                 }
             }
 
-            // FM: the YM2610 has four channels. Six were allocated (YM2610B has six), but channel 4
-            // is the last one the MVS chip can address, so rendering only 0..3 dropped it entirely.
-            //
-            // `>> 3` matches ymfm's scale: an operator is 14-bit (+-8191) and the four-op sum is
-            // shifted right by one before panning (`m_fm.output(..., 1, 32767, ...)`), so a channel is
-            // +-16382. Our operator output is +-32767, i.e. 4x, plus the missing >>1 = 8x.
-            for ch in 0..4 {
-                // ymfm: each operator is 14-bit with the sign, and the channel's four-operator sum is
-                // shifted right by one (`m_fm.output(..., 1, 32767, ...)`).
-                let v = self.fm_channel(ch) >> 1;
+            // FM output: `fm_engine_base::output(out, rshift = 1, clipmax = 32767)`, then pan.
+            for ch in 0..6 {
+                let v = self.fm_channel_out(ch, 1, 32767);
                 let pan = self.fm[ch].pan;
                 if pan & 0x80 != 0 {
                     left += v;
@@ -1251,82 +1274,37 @@ impl Ym2610 {
     }
 }
 
-/// Sine from a 32-bit phase, scaled to ±32767.
-fn sin_at(phase: u32) -> i32 {
-    const SINE: [i32; 65] = [
-        0, 3212, 6393, 9512, 12539, 15446, 18204, 20787, 23170, 25330, 27245, 28898, 30273, 31356,
-        32138, 32610, 32767, 32610, 32138, 31356, 30273, 28898, 27245, 25330, 23170, 20787, 18204,
-        15446, 12539, 9512, 6393, 3212, 0, -3212, -6393, -9512, -12539, -15446, -18204, -20787,
-        -23170, -25330, -27245, -28898, -30273, -31356, -32138, -32610, -32767, -32610, -32138,
-        -31356, -30273, -28898, -27245, -25330, -23170, -20787, -18204, -15446, -12539, -9512,
-        -6393, -3212, 0,
-    ];
-    // 64 table entries per cycle, linearly interpolated. A zero-order hold (the previous version)
-    // is a staircase: it puts strong energy at every multiple of 64 x the note, which is heard as a
-    // metallic buzz on top of the melody and made a 500 Hz note measure like 4 kHz.
-    let idx = ((phase >> 26) & 0x3F) as usize;
-    let frac = ((phase >> 20) & 0x3F) as i32; // 6-bit fraction between entries
-    let a = SINE[idx];
-    let b = if idx == 63 { SINE[0] } else { SINE[idx + 1] };
-    a + ((b - a) * frac) / 64
-}
-
-
 /// ymfm `attenuation_to_volume`'s power table (`ymfm_fm.ipp`): 10-bit mantissas with the
 /// implicit leading bit folded in and pre-shifted by 2, so the lookup is a shift.
 const POWER_TABLE: [u16; 256] = [
-    8168, 8148, 8124, 8104, 8080, 8060, 8040, 8016,
-    7996, 7972, 7952, 7932, 7908, 7888, 7864, 7844,
-    7824, 7804, 7780, 7760, 7740, 7720, 7696, 7676,
-    7656, 7636, 7616, 7592, 7572, 7552, 7532, 7512,
-    7492, 7472, 7452, 7432, 7412, 7392, 7372, 7352,
-    7332, 7312, 7292, 7272, 7252, 7232, 7212, 7192,
-    7176, 7156, 7136, 7116, 7096, 7076, 7060, 7040,
-    7020, 7000, 6984, 6964, 6944, 6928, 6908, 6888,
-    6868, 6852, 6832, 6816, 6796, 6776, 6760, 6740,
-    6724, 6704, 6688, 6668, 6652, 6632, 6616, 6596,
-    6580, 6560, 6544, 6524, 6508, 6492, 6472, 6456,
-    6436, 6420, 6404, 6384, 6368, 6352, 6336, 6316,
-    6300, 6284, 6264, 6248, 6232, 6216, 6200, 6180,
-    6164, 6148, 6132, 6116, 6100, 6080, 6064, 6048,
-    6032, 6016, 6000, 5984, 5968, 5952, 5936, 5920,
-    5904, 5888, 5872, 5856, 5840, 5824, 5808, 5792,
-    5776, 5760, 5744, 5732, 5716, 5700, 5684, 5668,
-    5652, 5636, 5624, 5608, 5592, 5576, 5564, 5548,
-    5532, 5516, 5504, 5488, 5472, 5456, 5444, 5428,
-    5412, 5400, 5384, 5368, 5356, 5340, 5328, 5312,
-    5296, 5284, 5268, 5256, 5240, 5228, 5212, 5200,
-    5184, 5168, 5156, 5144, 5128, 5116, 5100, 5088,
-    5072, 5060, 5044, 5032, 5020, 5004, 4992, 4976,
-    4964, 4952, 4936, 4924, 4912, 4896, 4884, 4872,
-    4856, 4844, 4832, 4820, 4804, 4792, 4780, 4768,
-    4752, 4740, 4728, 4716, 4704, 4688, 4676, 4664,
-    4652, 4640, 4628, 4616, 4600, 4588, 4576, 4564,
-    4552, 4540, 4528, 4516, 4504, 4492, 4480, 4468,
-    4456, 4444, 4432, 4420, 4408, 4396, 4384, 4372,
-    4360, 4348, 4336, 4324, 4312, 4300, 4288, 4276,
-    4264, 4256, 4244, 4232, 4220, 4208, 4196, 4184,
-    4176, 4164, 4152, 4140, 4128, 4120, 4108, 4096,
+    8168, 8148, 8124, 8104, 8080, 8060, 8040, 8016, 7996, 7972, 7952, 7932, 7908, 7888, 7864, 7844,
+    7824, 7804, 7780, 7760, 7740, 7720, 7696, 7676, 7656, 7636, 7616, 7592, 7572, 7552, 7532, 7512,
+    7492, 7472, 7452, 7432, 7412, 7392, 7372, 7352, 7332, 7312, 7292, 7272, 7252, 7232, 7212, 7192,
+    7176, 7156, 7136, 7116, 7096, 7076, 7060, 7040, 7020, 7000, 6984, 6964, 6944, 6928, 6908, 6888,
+    6868, 6852, 6832, 6816, 6796, 6776, 6760, 6740, 6724, 6704, 6688, 6668, 6652, 6632, 6616, 6596,
+    6580, 6560, 6544, 6524, 6508, 6492, 6472, 6456, 6436, 6420, 6404, 6384, 6368, 6352, 6336, 6316,
+    6300, 6284, 6264, 6248, 6232, 6216, 6200, 6180, 6164, 6148, 6132, 6116, 6100, 6080, 6064, 6048,
+    6032, 6016, 6000, 5984, 5968, 5952, 5936, 5920, 5904, 5888, 5872, 5856, 5840, 5824, 5808, 5792,
+    5776, 5760, 5744, 5732, 5716, 5700, 5684, 5668, 5652, 5636, 5624, 5608, 5592, 5576, 5564, 5548,
+    5532, 5516, 5504, 5488, 5472, 5456, 5444, 5428, 5412, 5400, 5384, 5368, 5356, 5340, 5328, 5312,
+    5296, 5284, 5268, 5256, 5240, 5228, 5212, 5200, 5184, 5168, 5156, 5144, 5128, 5116, 5100, 5088,
+    5072, 5060, 5044, 5032, 5020, 5004, 4992, 4976, 4964, 4952, 4936, 4924, 4912, 4896, 4884, 4872,
+    4856, 4844, 4832, 4820, 4804, 4792, 4780, 4768, 4752, 4740, 4728, 4716, 4704, 4688, 4676, 4664,
+    4652, 4640, 4628, 4616, 4600, 4588, 4576, 4564, 4552, 4540, 4528, 4516, 4504, 4492, 4480, 4468,
+    4456, 4444, 4432, 4420, 4408, 4396, 4384, 4372, 4360, 4348, 4336, 4324, 4312, 4300, 4288, 4276,
+    4264, 4256, 4244, 4232, 4220, 4208, 4196, 4184, 4176, 4164, 4152, 4140, 4128, 4120, 4108, 4096,
 ];
 
 /// ymfm `attenuation_increment`: the 4-bit attenuation step for a 6-bit rate and a 3-bit index.
 const INCREMENT_TABLE: [u32; 64] = [
-    0x00000000, 0x00000000, 0x10101010, 0x10101010,
-    0x10101010, 0x10101010, 0x11101110, 0x11101110,
-    0x10101010, 0x10111010, 0x11101110, 0x11111110,
-    0x10101010, 0x10111010, 0x11101110, 0x11111110,
-    0x10101010, 0x10111010, 0x11101110, 0x11111110,
-    0x10101010, 0x10111010, 0x11101110, 0x11111110,
-    0x10101010, 0x10111010, 0x11101110, 0x11111110,
-    0x10101010, 0x10111010, 0x11101110, 0x11111110,
-    0x10101010, 0x10111010, 0x11101110, 0x11111110,
-    0x10101010, 0x10111010, 0x11101110, 0x11111110,
-    0x10101010, 0x10111010, 0x11101110, 0x11111110,
-    0x10101010, 0x10111010, 0x11101110, 0x11111110,
-    0x11111111, 0x21112111, 0x21212121, 0x22212221,
-    0x22222222, 0x42224222, 0x42424242, 0x44424442,
-    0x44444444, 0x84448444, 0x84848484, 0x88848884,
-    0x88888888, 0x88888888, 0x88888888, 0x88888888,
+    0x00000000, 0x00000000, 0x10101010, 0x10101010, 0x10101010, 0x10101010, 0x11101110, 0x11101110,
+    0x10101010, 0x10111010, 0x11101110, 0x11111110, 0x10101010, 0x10111010, 0x11101110, 0x11111110,
+    0x10101010, 0x10111010, 0x11101110, 0x11111110, 0x10101010, 0x10111010, 0x11101110, 0x11111110,
+    0x10101010, 0x10111010, 0x11101110, 0x11111110, 0x10101010, 0x10111010, 0x11101110, 0x11111110,
+    0x10101010, 0x10111010, 0x11101110, 0x11111110, 0x10101010, 0x10111010, 0x11101110, 0x11111110,
+    0x10101010, 0x10111010, 0x11101110, 0x11111110, 0x10101010, 0x10111010, 0x11101110, 0x11111110,
+    0x11111111, 0x21112111, 0x21212121, 0x22212221, 0x22222222, 0x42224222, 0x42424242, 0x44424442,
+    0x44444444, 0x84448444, 0x84848484, 0x88848884, 0x88888888, 0x88888888, 0x88888888, 0x88888888,
 ];
 
 /// Given a 5.8 fixed-point attenuation, return the 13-bit linear volume (ymfm).
@@ -1347,6 +1325,73 @@ fn env_gain(level: i32) -> i32 {
     let g = 32767.0 * 10f64.powf(-db / 20.0);
     g as i32
 }
+
+/// ymfm `abs_sin_attenuation`: the OPN chip's 4.8 log-sine, one quarter wave (256 entries).
+/// The full 1024-entry waveform mirrors this; see `sin_waveform()`.
+const S_SIN_TABLE: [u16; 256] = [
+    2137, 1731, 1543, 1419, 1326, 1252, 1190, 1137, 1091, 1050, 1013, 979, 949, 920, 894, 869, 846,
+    825, 804, 785, 767, 749, 732, 717, 701, 687, 672, 659, 646, 633, 621, 609, 598, 587, 576, 566,
+    556, 546, 536, 527, 518, 509, 501, 492, 484, 476, 468, 461, 453, 446, 439, 432, 425, 418, 411,
+    405, 399, 392, 386, 380, 375, 369, 363, 358, 352, 347, 341, 336, 331, 326, 321, 316, 311, 307,
+    302, 297, 293, 289, 284, 280, 276, 271, 267, 263, 259, 255, 251, 248, 244, 240, 236, 233, 229,
+    226, 222, 219, 215, 212, 209, 205, 202, 199, 196, 193, 190, 187, 184, 181, 178, 175, 172, 169,
+    167, 164, 161, 159, 156, 153, 151, 148, 146, 143, 141, 138, 136, 134, 131, 129, 127, 125, 122,
+    120, 118, 116, 114, 112, 110, 108, 106, 104, 102, 100, 98, 96, 94, 92, 91, 89, 87, 85, 83, 82,
+    80, 78, 77, 75, 74, 72, 70, 69, 67, 66, 64, 63, 62, 60, 59, 57, 56, 55, 53, 52, 51, 49, 48, 47,
+    46, 45, 43, 42, 41, 40, 39, 38, 37, 36, 35, 34, 33, 32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 23,
+    22, 21, 20, 20, 19, 18, 17, 17, 16, 15, 15, 14, 13, 13, 12, 12, 11, 10, 10, 9, 9, 8, 8, 7, 7,
+    7, 6, 6, 5, 5, 5, 4, 4, 4, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+
+
+/// ymfm `s_detune_adjustment`, indexed by 5-bit keycode and the 3-bit detune field.
+const S_DETUNE: [[i32; 4]; 32] = [
+    [0, 0, 1, 2],
+    [0, 0, 1, 2],
+    [0, 0, 1, 2],
+    [0, 0, 1, 2],
+    [0, 1, 2, 2],
+    [0, 1, 2, 3],
+    [0, 1, 2, 3],
+    [0, 1, 2, 3],
+    [0, 1, 2, 4],
+    [0, 1, 3, 4],
+    [0, 1, 3, 4],
+    [0, 1, 3, 5],
+    [0, 2, 4, 5],
+    [0, 2, 4, 6],
+    [0, 2, 4, 6],
+    [0, 2, 5, 7],
+    [0, 2, 5, 8],
+    [0, 3, 6, 8],
+    [0, 3, 6, 9],
+    [0, 3, 7, 10],
+    [0, 4, 8, 11],
+    [0, 4, 8, 12],
+    [0, 4, 9, 13],
+    [0, 5, 10, 14],
+    [0, 5, 11, 16],
+    [0, 6, 12, 17],
+    [0, 6, 13, 19],
+    [0, 7, 14, 20],
+    [0, 8, 16, 22],
+    [0, 8, 16, 22],
+    [0, 8, 16, 22],
+    [0, 8, 16, 22],
+];
+
+/// ymfm `s_algorithm_ops` (OPN algorithms 0..7), with `ALGORITHM(op2in,op3in,op4in,op1out,op2out,op3out)`.
+const ALGORITHM_OPS: [u16; 8] = [
+    1 | (2 << 1) | (3 << 4),                                  // 0: O1->O2->O3->O4
+    0 | (5 << 1) | (3 << 4),                                  // 1: (O1+O2)->O3->O4
+    0 | (2 << 1) | (6 << 4),                                  // 2: (O1+(O2->O3))->O4
+    1 | (0 << 1) | (7 << 4),                                  // 3: ((O1->O2)+O3)->O4
+    1 | (0 << 1) | (3 << 4) | (1 << 8),                       // 4: (O1->O2)+(O3->O4)
+    1 | (1 << 1) | (1 << 4) | (1 << 8) | (1 << 9),            // 5
+    1 | (0 << 1) | (0 << 4) | (1 << 8) | (1 << 9),            // 6
+    0 | (0 << 1) | (0 << 4) | (1 << 7) | (1 << 8) | (1 << 9), // 7
+];
 
 #[cfg(test)]
 mod tests {
@@ -1530,10 +1575,11 @@ mod tests {
         reg(&mut ym, 0, 0x60, 0x00);
         reg(&mut ym, 0, 0x70, 0x00);
         reg(&mut ym, 0, 0x80, 0x0F);
-        // fnum = 0x269 (617), block = 6: 617 * 2^5 / 2^20 * 55555.6 = 1046 Hz. `$A4` bits 0-1 are the
-        // top two fnum bits, bits 2-4 the block.
+        // fnum = 0x269 (617), block = 6: 617 * 2^5 / 2^20 * 55555.6 = 1046 Hz. Under ymfm's
+        // `block_freq = (($A4 & 0x3f) << 8) | $A0`, `$A4` bits 0-2 are fnum bits 8-10 and bits 3-5
+        // are the block, so block 6 + fnum hi 2 is `$A4 = (6 << 3) | 2 = 0x32`.
         reg(&mut ym, 0, 0xA0, 0x69);
-        reg(&mut ym, 0, 0xA4, 0x1A);
+        reg(&mut ym, 0, 0xA4, 0x32);
         reg(&mut ym, 0, 0xB0, 0x07);
         reg(&mut ym, 0, 0xB4, 0xC0);
         reg(&mut ym, 0, 0x28, 0xF0);
@@ -1556,7 +1602,7 @@ mod tests {
         reg(&mut ym2, 0, 0x70, 0x00);
         reg(&mut ym2, 0, 0x80, 0x0F);
         reg(&mut ym2, 0, 0xA0, 0x69);
-        reg(&mut ym2, 0, 0xA4, 0x1A);
+        reg(&mut ym2, 0, 0xA4, 0x32);
         reg(&mut ym2, 0, 0xB0, 0x07);
         reg(&mut ym2, 0, 0xB4, 0xC0);
         reg(&mut ym2, 0, 0x28, 0xF0);

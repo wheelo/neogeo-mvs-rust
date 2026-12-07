@@ -20,14 +20,22 @@ Dates are the day the change landed in this tree. This project ships **no game d
 - Regression test `a_bank_select_executed_by_the_running_driver_takes_effect`: a tiny M1 selects bank 1
   with `IN A,($08)` and reads `$F000`; it fails on the old code and passes on the new.
 - `scripts/mame-audio-compare.lua` (inject the game's input curve into a local MAME and record its mixer)
-  and `scripts/audio-envelope-compare.py` (RMS-envelope comparison). Same harness as `portable-kof98`.
+  and `scripts/audio-envelope-compare.py` (RMS-envelope comparison).
 - `scripts/ymfm_ref.cpp` — a harness built against MAME's vendored `ymfm` that dumps the YM2610's raw FM
-  output for a `w/g` register sequence (the sample-level oracle for closing the FM gap).
+  output for a `w/g` register sequence (the sample-level oracle).
+- **The FM operator core is now bit-exact against `ymfm`.** Ported the 256-entry 4.8 log-sine waveform,
+  log-domain `compute_volume`, integer `compute_phase_step`, exact `cache_operator`/`clock_envelope`,
+  the `s_algorithm_ops` routing table with operator-1 feedback, and the `rshift=1` output. Verified
+  with `scripts/ymfm_ref.cpp` (MAME's vendored ymfm) vs this engine: single and multi-channel sequences
+  match **sample-for-sample (100 %, max abs diff 0)**. `docs/AUDIO-FIXES.md`.
+- **Fixed a real FM pitch bug:** ymfm packs `block_freq = (($A4 & 0x3f) << 8) | $A0`, so `fnum` is 11
+  bits and `block` is `$A4` bits 3-5 (not the datasheet's 2-4 / 0-1); we were putting notes 1-2 octaves
+  high.
+- Known gaps: LFO (PM/AM) unmodelled; SSG / ADPCM gain not bit-exact.
 
-### Findings (single keyed FM channel)
-- Both chips produce the same peak (16336, so our output scale matches ymfm's `>>1`/`clamp16`) but the
-  waveforms are essentially uncorrelated (**r ≈ 0.01**) — the gap is the synthesis (direct-sine vs ymfm's
-  4.8 log-sine table, f64 vs integer phase step). The exact port is specified in `docs/AUDIO-FIXES.md`.
+### Findings (single keyed FM channel, before the port)
+- Both chips produced the same peak (16336) but essentially uncorrelated waveforms (**r ≈ 0.01**) — the
+  gap was the synthesis. This is what the bit-exact port above closed (100 % identical now).
   (The `ym2610` constructor masks channels `0x36` by default; the harness passes `0x3f`.)
 
 ### Findings (MAME 0.289 audio comparison)

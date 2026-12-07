@@ -305,21 +305,20 @@ post-round song starts. See `docs/AUDIO-EVENTS.md` §19.
   at **r ≈ 0.43 at zero lag** (`scripts/audio-envelope-compare.py`), i.e. the loud/quiet shape roughly
   lines up but is not tight; our mix is quieter in the first ~60 s (≈1,000–1,600 vs MAME's ≈2,500–3,000)
   and louder around 66–87 s.
-- **Still open: FM bit-exactness against `ymfm`.** The difference above is the synth, not the data: our
-  FM is a functional synth (direct sine + dB envelope), not the chip's log-sine/exp tables, and the
-  ADPCM mixing gain is our own. A reference harness now measures the gap (see the next section): a
-  single keyed channel produces the **same peak** in both (16336, so the output scale already matches)
-  but the waveforms are essentially uncorrelated (**r ≈ 0.01**). Closing it is a faithful port of ymfm's
-  operator core, and the exact algorithm is written down below.
+- **FM is now bit-exact against `ymfm`.** The reference harness (`scripts/ymfm_ref.cpp` + `examples/ym_seq.rs`)
+  feeds the same register sequence to MAME's vendored `ymfm` and to this crate's `Ym2610`. After porting
+  the operator core (below), a single keyed channel and a richer multi-channel sequence (alg 0/2/4/7,
+  feedback, several pitches) both reproduce ymfm's raw output **sample-for-sample: 100 % identical,
+  max abs diff 0**. The remaining difference in the full-game envelope (r ≈ 0.47 vs MAME) is *not* the
+  FM synth — it is SSG, ADPCM gain, LFO (unimplemented), and the two emulators' slightly different
+  register *timing*.
 
-## Closing the FM gap: reference harness and the exact algorithm
+## FM: the ymfm port (done) and the harness
 
-`scripts/ymfm_ref.cpp` builds a tiny C++ harness against MAME's vendored `ymfm`
-(`games/mame/3rdparty/ymfm`) and dumps the chip's raw FM output for a register sequence;
-`examples/ym_seq.rs` feeds the **same** `w/g` sequence to this crate's `Ym2610`. The sequence file is
-`w <offset 0..3> <data>` (0/1 = low-bank address/data, 2/3 = high bank) and `g <n>` (render `n`
-chip-rate samples). Both write registers through the identical `offset` convention, so a line like
-`w 0 0x28` / `w 1 0xF0` keys on channel 0 in both chips.
+`scripts/ymfm_ref.cpp` builds against MAME's vendored `ymfm` (`games/mame/3rdparty/ymfm`) and dumps the
+chip's raw FM output for a register sequence; `examples/ym_seq.rs` feeds the **same** `w/g` sequence to
+this crate's `Ym2610`. Sequence lines are `w <offset 0..3> <data>` (0/1 = low-bank address/data, 2/3 =
+high bank) and `g <n>` (render `n` chip-rate samples); both chips use the identical `offset` convention.
 
 ```sh
 c++ -O2 -std=c++17 -I games/mame/3rdparty/ymfm/src scripts/ymfm_ref.cpp \
@@ -329,29 +328,31 @@ c++ -O2 -std=c++17 -I games/mame/3rdparty/ymfm/src scripts/ymfm_ref.cpp \
 cargo run --release --example ym_seq -- seq.txt ours.raw
 ```
 
-One caveat the harness exposed: the `ym2610` constructor's default `channel_mask` is `0x36`, which
-silences channels 0 and 3; pass `0x3f` to compare all six (the harness does).
+The port reproduced, item by item, from `ymfm_fm.ipp` / `ymfm_opn.h` / `ymfm_opn.cpp`:
 
-What a bit-exact port has to reproduce, from `ymfm_fm.ipp` / `ymfm_opn.h`:
+1. **Waveform = log-sine, 4.8 fixed point.** `waveform(i) = abs_sin_attenuation(i) | (((i >> 9) & 1) << 15)`,
+   with `abs_sin_attenuation` a 256-entry `s_sin_table` mirrored by inverting the low 8 bits when bit 8 is
+   set (`S_SIN_TABLE` here).
+2. **`compute_volume` in the log domain:** `attenuation_to_volume((wave & 0x7fff) + (env_attenuation << 2))`,
+   negated when bit 15 is set; early-out when `env > EG_QUIET (0x380)`.
+3. **Integer phase step** (`compute_phase_step`, no LFO): `(fnum << block) >> 2` + detune, clamp `0x1ffff`,
+   `* multiple >> 1`. (`s_phase_step` is OPM/OPZ only — OPN derives the step arithmetically.)
+4. **Envelope** (`cache_operator_data` + `clock_envelope` + `envelope_attenuation`): keycode from `0xfe80`,
+   detune from `s_detune_adjustment`, EG rates via `effective_rate`, the attack `(~env*inc)>>4`, and the
+   `env_counter` skip so the EG clocks at 1/4 of the FM sample rate.
+5. **Channel algorithm**: the 8 OPN algorithms route operator outputs through `s_algorithm_ops` with the
+   packed `(op2in,op3in,op4in,op1out,op2out,op3out)` masks; operator-1 feedback from the previous two
+   samples.
+6. **Output**: `fm_channel_out(.., rshift = 1, clipmax = 32767)` then pan from `$B4`.
 
-1. **Waveform = log-sine, 4.8 fixed point, 1024 entries.** `m_waveform[i] = abs_sin_attenuation(i) |
-   ((i >> 9) & 1) << 15`, where `abs_sin_attenuation` is a **256-entry** `s_sin_table` (values `0x859…
-   0x000`) with the second half mirrored by inverting the low 8 bits when bit 8 is set. Our `sin_at` is a
-   65-entry *linear* sine — a different representation, so it cannot match sample-for-sample.
-2. **`compute_volume` in the log domain:** `attenuation_to_volume((waveform[phase & 0x3FF] & 0x7fff) +
-   (envelope_attenuation << 2))`, negated when bit 15 of the waveform entry is set. (We currently do a
-   linear `sin * amp >> 15`.)
-3. **Integer phase step** from `s_phase_step[768]` indexed by `(block << 6) | fnum`, not the f64
-   `fnum * 2^(block-1) * mult` we use (close in frequency, but off enough to decorrelate a waveform).
-4. **Envelope**: the v0.2.13 port already follows ymfm's `clock_envelope`/`attenuation_increment`; the
-   remaining pieces are the AM/LFO term (zero without LFO) and `EG_QUIET` early-out.
-5. **Channel algorithm**: the 8 OPN algorithms route operator outputs through a fixed table
-   (`fm_channel::clock`), with feedback from the last two samples of operator 1; ours approximates it.
-6. **Output**: `m_fm.output(out, rshift=1, clipmax=32767)` then `clamp16` — the `>> 1` we already apply.
+The port also corrected a real **pitch** bug: ymfm packs `block_freq = (($A4 & 0x3f) << 8) | $A0`, so
+**fnum is 11 bits** (`$A4` bits 0-2) and **block is `$A4` bits 3-5** — not the datasheet's bits 2-4 / 0-1.
+We had read the datasheet layout, which put every note 1-2 octaves high; the harness caught it (ymfm
+`block_freq = 0x1269` where we computed `0x2269`). `fm_pitch_matches_the_opn_formula` now targets the
+correct packing.
 
-So the task is bounded and the harness is the oracle: port `abs_sin_attenuation` + the waveform table,
-`compute_volume`, and the integer `phase_step`, then iterate a single-keyed-channel test until `r` reaches
-1.0 and the raw byte streams are identical.
+**Still open for full-game parity:** LFO (PM/AM) is not modelled, and SSG / ADPCM gain / register timing
+are not bit-exact — only the FM operator core is.
 
 ## How to reproduce any of this
 
