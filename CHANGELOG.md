@@ -5,6 +5,21 @@ Dates are the day the change landed in this tree. This project ships **no game d
 ## [Unreleased]
 
 ### Added
+- The `audio` summary now counts the M1 note dispatcher's **note-on path** (`$0391`) and **note-off
+  path** (`$03AA`), and histograms the note value at `$0368`.
+
+### Findings (2,400 frames, coin + start + A)
+- `$0AB6` is `A + B`, so `$FD17 = C + B`: a channel/base index, not a note.
+- `$0368` is the note dispatcher; a **note value of 0 means note off** (`LD A,D; JP Z,$03AA`), and
+  `$03A7` writes `$80 | $26FF[channel]` to bank-1 register 0 (bit 7 set = key-off).
+- **99.75% of its calls are note-off**: note-on 31, note-off 12,153; the real note entry `$0368` only
+  twice (value `$F0`). The two hot opcodes `$39`/`$3B` end at `$1DC7: LD A,C; JP $03A7` — "switch
+  channel `$FD17 - 8` off".
+- With the §8 finding (the streamer at `$2170` never runs), the chain is complete: no song is loaded,
+  so the interpreter consumes bytes that resolve to note-off. The remaining gap is upstream: what should
+  set the script pointer used at `$2170`. `docs/AUDIO-EVENTS.md` §10.
+
+### Added
 - `KOF98_SND_EVENTS` also logs the **dispatched opcode** (`E OP <clock> <frame> <op>`) at `$1C65`, and
   the `[snd]` state line prints `$FD17` — the command value the note handlers branch on.
 

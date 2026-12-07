@@ -40,6 +40,14 @@ pub struct Sound {
     nmi_line: bool,
     /// `KOF98_SND_DI_AFTER=<frame>`: diagnostic, see `run`.
     di_after: Option<u64>,
+    /// Counts of the two outcomes of the M1's note dispatcher at `$0368`: `$0391` continues to the
+    /// key-on path (`$1FD5` -> `$03F5` -> `$0232`), `$03AA` is the note-off path taken when the note
+    /// value is 0. Their ratio is "how much music is the engine actually being asked to play".
+    pub note_on_path: u64,
+    pub note_off_path: u64,
+    /// Histogram of the note value (D) at the M1's note dispatcher `$0368`. If this is nearly all
+    /// zero, the song is asking for silence, not for notes.
+    pub note_value_hist: [u32; 256],
     /// The last opcode the interpreter could not run, for the board's diagnostics.
     pub last_error: Option<Z80Error>,
     /// The sound chip, as much of it as the driver's start-up needs.
@@ -99,6 +107,9 @@ impl Sound {
             di_after: std::env::var("KOF98_SND_DI_AFTER")
                 .ok()
                 .and_then(|s| s.trim().parse::<u64>().ok()),
+            note_on_path: 0,
+            note_off_path: 0,
+            note_value_hist: [0; 256],
             ym: Ym2610::default(),
             port_in_counts: [0; 256],
             port_out_counts: [0; 256],
@@ -328,6 +339,12 @@ impl Sound {
             // driver is actually running, and whether it ends immediately.
             if cpu.pc == 0x1C65 && self.event_count < 20_000 {
                 self.event("OP", cpu.cycles, cpu.a as u16);
+            }
+            match cpu.pc {
+                0x0391 => self.note_on_path += 1,
+                0x03AA => self.note_off_path += 1,
+                0x0368 => self.note_value_hist[cpu.d as usize & 0xFF] += 1,
+                _ => {}
             }
             let outcome = cpu.step(self);
             self.z80 = cpu;

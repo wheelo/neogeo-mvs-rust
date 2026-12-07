@@ -1494,6 +1494,30 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
             mvs.sound.visited[0x012B],
             mvs.sound.visited[0x0175],
         );
+        println!(
+            "  M1 note dispatcher: note-on path {} times, note-off path {} times (note value 0)",
+            mvs.sound.note_on_path, mvs.sound.note_off_path
+        );
+        {
+            let mut vals: Vec<(usize, u32)> = (0..256)
+                .map(|i| (i, mvs.sound.note_value_hist[i]))
+                .filter(|&(_, n)| n > 0)
+                .collect();
+            vals.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+            let top: Vec<String> = vals
+                .iter()
+                .take(6)
+                .map(|&(v, n)| format!("${v:02x}x{n}"))
+                .collect();
+            println!(
+                "  M1 note values at $0368: {}",
+                if top.is_empty() {
+                    "none".to_string()
+                } else {
+                    top.join(" ")
+                }
+            );
+        }
     }
     let st = mvs.sound.ym.stats;
     println!(

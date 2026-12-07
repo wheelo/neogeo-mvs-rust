@@ -379,3 +379,72 @@ note-producing path behind `$FD17`/`$0AB6`:
 
 Everything in this document is reproducible with the three switches named in §5, plus
 `KOF98_AUDIO_SOLO`, `KOF98_FM_REGS`, `KOF98_ADPCM_B_PAN` and `KOF98_Z80_IFF_TRACE`.
+
+## 10. The note engine: 99.75% of its calls are note-*off*
+
+Following `$FD17` down to the sound-producing code closes the loop with §8.
+
+### 10.1 `$0AB6` — where `$FD17` comes from
+
+```
+$0AB6: BIT 7,A
+$0AB8: JP M,$0ABD
+$0ABB: ADD A,B
+$0ABC: RET             ; A = A + B, flags untouched
+$0ABD: ADD A,B
+$0ABE: OR A
+$0ABF: RET             ; same sum, flags updated
+```
+
+So `$FD17 = C + B` (the caller does `LD A,C`, and B was loaded just before). The two returns differ
+only in whether the flags are refreshed — that is the `EX AF,AF'` dance at `$1943-$1948` around
+`LD ($FD17),A`. `$FD17` is therefore a small index (a channel plus a base), not a note.
+
+### 10.2 The note dispatcher at `$0368`
+
+```
+$0368: LD A,($FD99)      ; mode: 0 = one path, non-zero = the other
+...
+$037A: LD A,D            ; D = the note value handed in
+$037C: JP Z,$03AA        ; D == 0 -> NOTE OFF
+$037F: JP $0391          ; D != 0 -> $1FD5 -> $03F5 -> $0232  (key on)
+```
+
+`$03AA` is inside the note-off routine: `$03A7` reads `$26FF[channel]` (a per-channel mask), writes
+`$80 | mask` to bank-1 register 0 (`$26C9`, ports `$06/$07`) — **bit 7 set is key-off in ymfm** — then
+clears the ADPCM flag register `$1C` (`$26E5`).
+
+### 10.3 Measured over 2,400 frames (coin + start + A)
+
+| counter | value |
+|---|---|
+| note-on path (`$0391`) | **31** |
+| note-off path (`$03AA`) | **12,153** |
+| real note entry `$0368` (with a note value) | **2** (value `$F0`) |
+
+So 99.75% of the dispatcher's work is switching channels **off**, and the entry that carries a real
+note value is essentially unused. The two opcodes the interpreter spends its time in — `$39` (1,144×)
+and `$3B` (889×) — reach it like this:
+
+```
+$1D6C: LD A,($FD17) ; ... ; CP $0E ; JR NZ,$1DA5
+$1DA5: SUB $08 ; LD C,A              ; channel = $FD17 - 8
+$1DAD: ... $1DB0: LD HL,$F9DB ; stride 5 per channel ...
+$1DC5: OR A ; RET NZ
+$1DC7: LD A,C ; JP $03A7             ; NOTE OFF for that channel
+```
+
+i.e. **`$39`/`$3B` are "switch a channel off", and they are 96% of everything the engine dispatches.**
+
+### 10.4 Conclusion, and the single remaining fix
+
+§8 found that the song streamer (`$2170`) never runs, so the driver's command ring is never filled.
+§10 shows the consequence from the other side: with no song loaded, the interpreter is fed bytes that
+resolve to the note-off opcode, and the note path is effectively never asked to play. The chip, the
+mixer, the pitch, the levels and the 68k→Z80 link are all measured correct; the music is missing
+because **nothing ever loads a song into the driver**.
+
+The fix therefore belongs upstream of everything touched so far: find what writes the script pointer
+consumed at `$2170` (`LD B,(HL)` with `HL` from the channel struct at `$F9DB`) and why it is never
+set. `KOF98_SND_EVENTS` (`E OP`), the two `visited` probe lines and the note-path counters added here
+are the instruments for that; nothing else about the audio path needs changing.
