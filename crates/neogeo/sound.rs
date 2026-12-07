@@ -34,6 +34,10 @@ pub struct Sound {
     command: u8,
     reply: u8,
     nmi_enabled: bool,
+    /// Command pending, and the current level of (enabled && pending): the NMI is raised on the rise
+    /// of that line, not on every command write or enable write.
+    nmi_pending: bool,
+    nmi_line: bool,
     /// The last opcode the interpreter could not run, for the board's diagnostics.
     pub last_error: Option<Z80Error>,
     /// The sound chip, as much of it as the driver's start-up needs.
@@ -53,7 +57,9 @@ pub struct Sound {
     /// How many times the driver wrote the first byte of its NMI command table ($FD25). Zero means the
     /// table was never built, so a dispatched command has nowhere to go.
     pub fd25_writes: u64,
-    /// Writes to the M1's BGM chain state (`$FA1D` countdown, `$FA1E` segment pointer).
+    /// The BGM chain state the M1 keeps: `$FA1D` is a countdown, `$FA1E` a segment pointer. Counting the
+    /// writes to them answers "does anything re-arm the music?" — `$0799` only starts the next segment
+    /// while `$FA1D` is non-zero.
     pub fa1d_writes: u64,
     pub fa1e_writes: u64,
     /// 68k cycles handed to the sound board so far; the Z80 target is `z80_clock_accum / 3`. Accumulating
@@ -76,6 +82,8 @@ impl Sound {
             command: 0,
             reply: 0,
             nmi_enabled: false,
+            nmi_pending: false,
+            nmi_line: false,
             last_error: None,
             ym: Ym2610::default(),
             port_in_counts: [0; 256],
@@ -124,7 +132,7 @@ impl Sound {
     }
 
     /// Diagnostics: a hex dump of sound RAM (addresses $F800-$FFFF map to 0..0x7FF).
-    /// One byte of the sound RAM (diagnostics).
+    /// One byte of the sound RAM (diagnostics: the M1 keeps its music chain state at `$FA1D`/`$FA1E`).
     pub fn ram_byte(&self, addr: u16) -> u8 {
         self.ram[(addr as usize) & 0x7FF]
     }
@@ -170,21 +178,32 @@ impl Sound {
         self.command = 0;
         self.reply = 0;
         self.nmi_enabled = false;
+        self.nmi_pending = false;
+        self.nmi_line = false;
         self.last_error = None;
     }
 
     /// The 68000 writes a command: latch it and raise the NMI, which is how the driver wakes up.
+    /// The NMI is **edge-triggered** on the rise of (enabled && command pending), so a command that
+    /// arrives before the driver enables the line still wakes it when the enable write lands.
     pub fn command(&mut self, value: u8) {
         self.command = value;
+        self.nmi_pending = true;
         if std::env::var("KOF98_SND_TRACE").is_ok() {
             eprintln!(
                 "  [snd] 68k command {value:#04x}, nmi_enabled={}",
                 self.nmi_enabled
             );
         }
-        if self.nmi_enabled {
+        self.update_nmi();
+    }
+
+    fn update_nmi(&mut self) {
+        let line = self.nmi_enabled && self.nmi_pending;
+        if line && !self.nmi_line {
             self.z80.nmi_pending = true;
         }
+        self.nmi_line = line;
     }
 
     /// The 68000 reads the driver's reply.
@@ -317,6 +336,8 @@ impl Z80Bus for Sound {
         match low {
             0x00 => {
                 self.z80.nmi_pending = false;
+                self.nmi_pending = false;
+                self.update_nmi();
                 if std::env::var("KOF98_SND_TRACE").is_ok() {
                     eprintln!(
                         "  [snd] Z80 IN cmd = {:#04x} (pc {:#06x})",
@@ -352,9 +373,7 @@ impl Z80Bus for Sound {
             0x04..=0x07 => self.ym.write(low, value),
             0x08 => {
                 self.nmi_enabled = (port as u8) & 0x10 == 0;
-                if !self.nmi_enabled {
-                    self.z80.nmi_pending = false;
-                }
+                self.update_nmi();
             }
             0x0C => {
                 self.reply = value;

@@ -41,6 +41,14 @@ const ADPCM_STEPS: [i32; 49] = [
 
 const STEP_INC: [i32; 8] = [-1, -1, -1, -1, 2, 5, 7, 9];
 
+/// SSG volume 0..=31 to amplitude, from `ymfm_ssg.cpp` (`s_amplitudes`, biased so 0 == 0).
+/// The register's 4-bit volume is doubled and forced odd (`volume * 2 | 1`), so index 31 is the
+/// loudest a single channel can be.
+const SSG_AMPLITUDES: [i16; 32] = [
+    0, 32, 78, 141, 178, 222, 262, 306, 369, 441, 509, 585, 701, 836, 965, 1112, 1334, 1595, 1853,
+    2146, 2576, 3081, 3576, 4135, 5000, 6006, 7023, 8155, 9963, 11976, 14132, 16382,
+];
+
 /// The YM2610's ADPCM-A and ADPCM-B address/limit registers count **256-byte units**: ymfm builds
 /// both engines with `address_shift = 8` (`ym2610::ym2610`: `m_adpcm_a(intf, 8), m_adpcm_b(intf, 8)`),
 /// so a 16-bit register times 256 spans the 16 MiB sample ROM exactly. Shifting by 1 (the old code)
@@ -122,7 +130,7 @@ struct FmChannel {
 
 /// How often the driver touched each part of the chip. "No sound" is answered by these numbers:
 /// either the Z80 never writes the chip, or it writes it and our decode drops the writes.
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Stats {
     pub ssg: u64,
     pub fm: u64,
@@ -131,6 +139,43 @@ pub struct Stats {
     pub adpcm_a_keyons: u64,
     pub adpcm_b_keyons: u64,
     pub fm_keyons: u64,
+    /// Peak of each source as it reaches the mixer "no sound" then says *which* of the four
+    /// generators is silent instead of only `peak 0` for the whole mix.
+    pub peak_ssg: i32,
+    pub peak_fm: i32,
+    pub peak_adpcm_a: i32,
+    pub peak_adpcm_b: i32,
+    /// Samples where each source was non-zero.
+    pub live_ssg: u64,
+    pub live_fm: u64,
+    pub live_adpcm_a: u64,
+    pub live_adpcm_b: u64,
+    /// Histogram of the values written to `$28` (FM key on/off), both banks. The driver's encoding
+    /// is the only way to tell a key-on from a key-off here: this is the field that settles it.
+    pub keyon_vals: [u64; 256],
+}
+
+impl Default for Stats {
+    fn default() -> Self {
+        Self {
+            ssg: 0,
+            fm: 0,
+            adpcm_a: 0,
+            adpcm_b: 0,
+            adpcm_a_keyons: 0,
+            adpcm_b_keyons: 0,
+            fm_keyons: 0,
+            peak_ssg: 0,
+            peak_fm: 0,
+            peak_adpcm_a: 0,
+            peak_adpcm_b: 0,
+            live_ssg: 0,
+            live_fm: 0,
+            live_adpcm_a: 0,
+            live_adpcm_b: 0,
+            keyon_vals: [0; 256],
+        }
+    }
 }
 
 pub struct Ym2610 {
@@ -151,6 +196,10 @@ pub struct Ym2610 {
     ssg_volume: [u8; 3],
     ssg_noise: bool,
     ssg_noise_period: u16,
+    /// SSG mixer ($07): bits 0-2 = tone enable (active low), bits 3-5 = noise enable. ymfm gates a
+    /// channel with `(noise_enable | noise_state) & (tone_enable | tone_state)`, and the amplitude
+    /// comes from a 32-entry table (attenuation), not a linear `volume * scale`.
+    ssg_mixer: u8,
     fm: [FmChannel; 6],
     /// Timer state, in Z80 clocks (the MVS Z80 is 4 MHz; the YM2610 clock is 8 MHz).
     ///
@@ -175,6 +224,10 @@ pub struct Ym2610 {
     timer_b_flag: bool,
     /// Last clock value seen, so a register write can arm a timer relative to "now".
     now: u64,
+    /// Status bit 7 is *busy*, and ymfm keeps it set for `32 * prescale` chip clocks after a write
+    /// (`ymfm_set_busy_end`). The old code reported the IRQ line there instead, so the driver always
+    /// read `$81` where MAME reads `$00`/`$01`, and took a different branch.
+    busy_until: u64,
 }
 
 impl Default for Ym2610 {
@@ -185,11 +238,20 @@ impl Default for Ym2610 {
 
 impl Ym2610 {
     pub fn new() -> Self {
+        // ymfm's `adpcm_a_registers::reset`: the per-channel level/pan registers come up as `$DF`
+        // (instrument level 31 = loudest, both pans on, i.e. centred). Some Neo Geo homebrew relies
+        // on it, and KOF '98 never writes these six registers at all: MAME logs only `$101 = $3F`
+        // (the ADPCM-A total level) for a whole run, so everything else stays at these defaults.
+        // Starting from 0 muted every channel (pan 0) and set the level to the quietest step.
+        let mut regs = [[0u8; 0x100]; 2];
+        for ch in 0..6 {
+            regs[1][0x08 + ch] = 0xDF;
+        }
         Self {
             stats: Stats::default(),
             reg_writes: [[0; 256]; 2],
             addr: [0; 2],
-            regs: [[0; 0x100]; 2],
+            regs,
             ticks: 0,
             adpcm_a_div: 0,
             adpcm_a: [AdpcmA::default(); 6],
@@ -199,6 +261,7 @@ impl Ym2610 {
             ssg_volume: [0; 3],
             ssg_noise: false,
             ssg_noise_period: 1,
+            ssg_mixer: 0,
             fm: [FmChannel::default(); 6],
             timer_a_due: None,
             timer_b_due: None,
@@ -213,6 +276,7 @@ impl Ym2610 {
             timer_a_flag: false,
             timer_b_flag: false,
             now: 0,
+            busy_until: 0,
         }
     }
 
@@ -225,7 +289,29 @@ impl Ym2610 {
             return;
         }
         let reg = self.addr[chip] as usize;
+        // `KOF98_YM_TRACE2=1`: the handful of registers that decide whether anything is audible.
+        // `$28` is FM key-on, `$11` ADPCM-B pan, `$1B` ADPCM-B level, `$19/$1A` its rate.
+        if std::env::var_os("KOF98_YM_TRACE2").is_some()
+            && matches!(reg, 0x28 | 0x11 | 0x19 | 0x1A | 0x1B | 0x16 | 0x17)
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static N: AtomicU64 = AtomicU64::new(0);
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            if n < 48 {
+                eprintln!("[ym2] bank{chip} ${reg:02x} = {value:#04x}");
+            }
+        }
+        if std::env::var_os("KOF98_YM_TRACE").is_some() && matches!(reg, 0x24 | 0x25 | 0x26 | 0x27)
+        {
+            eprintln!("[ym] bank{chip} port{port} ${reg:02x} = {value:#04x}");
+        }
         self.regs[chip][reg] = value;
+        if reg == 0x28 {
+            self.stats.keyon_vals[value as usize] += 1;
+        }
+        // ymfm marks the chip busy for `32 * prescale` chip clocks after every data write; at 8 MHz
+        // that is 192 chip clocks = 96 Z80 clocks.
+        self.busy_until = self.now + 96;
         self.reg_writes[chip][reg] += 1;
         if chip == 0 {
             self.write_low_bank(reg, value);
@@ -246,46 +332,59 @@ impl Ym2610 {
                 self.write_adpcm_b(reg & 0x0F, value)
             }
             0x27 => {
-                // OPNA timer control word (see the field docs above).
+                // OPNA timer control, matching ymfm `fm_engine_base::engine_mode_write`:
+                //   bit0/1 = load timer A/B, bit2/3 = enable its IRQ, bit4/5 = reset its flag.
+                // Bits 6/7 are CSM / multi-frequency, *not* load bits. A load bit arms the timer only
+                // when it is not already running; writing load=0 stops it (ymfm's `update_timer`).
                 if std::env::var_os("KOF98_YM_TRACE").is_some() {
                     eprintln!(
                         "[ym] $27 = {value:#04x} (A period {} B period {})",
                         self.timer_a_period, self.timer_b_period
                     );
                 }
-                // Loading a timer arms it only when it is not already running. The KOF drivers write
-                // `$27 = $1f` on every status poll (load A+B, enable A+B, reset A), and re-arming on
-                // every write kept postponing the expiry for ever: the flag never latched, so the
-                // driver spun ~300k times and never keyed a channel on.
-                if value & (0x01 | 0x40) != 0 && self.timer_a_due.is_none() {
-                    self.timer_a_due = Some(self.now + self.timer_a_period.max(1));
+                if value & 0x01 != 0 {
+                    if self.timer_a_due.is_none() {
+                        self.timer_a_due = Some(self.now + self.timer_a_period.max(1));
+                    }
+                } else {
+                    self.timer_a_due = None;
                 }
-                if value & (0x02 | 0x40) != 0 && self.timer_b_due.is_none() {
-                    self.timer_b_due = Some(self.now + self.timer_b_period.max(1));
+                if value & 0x02 != 0 {
+                    if self.timer_b_due.is_none() {
+                        self.timer_b_due = Some(self.now + self.timer_b_period.max(1));
+                    }
+                } else {
+                    self.timer_b_due = None;
                 }
                 self.timer_a_enabled = value & 0x04 != 0;
                 self.timer_b_enabled = value & 0x08 != 0;
-                if value & (0x10 | 0x80) != 0 {
+                if value & 0x10 != 0 {
                     self.timer_a_flag = false;
                 }
-                if value & (0x20 | 0x80) != 0 {
+                if value & 0x20 != 0 {
                     self.timer_b_flag = false;
                 }
             }
             // OPN-B timer periods live in $24/$25 (timer A: high 8 bits + low 2) and $26 (timer B).
             // $30/$31 are FM DT/MULT and used to be mistaken for the period registers here, which is
             // why the period never moved off its default.
+            //
+            // Unit: `tick` counts Z80 clocks (4 MHz). ymfm arms `(1024 - value) * OPERATORS(24) *
+            // prescale(6)` **chip** clocks (8 MHz), i.e. 144/2 = 72 Z80 clocks per step; timer B has
+            // an extra *16. The old `*4` / `*64` made timer A fire ~18x too often, so the driver sat in
+            // a status-poll loop (204,969 `$27` writes over 68 s against MAME's 175) and never played
+            // its sequencer.
             0x24 => {
                 self.timer_a_hi = value;
                 let na = ((self.timer_a_hi as u64) << 2) | self.timer_a_lo as u64;
-                self.timer_a_period = (1024u64.saturating_sub(na)) * 4;
+                self.timer_a_period = (1024u64.saturating_sub(na)) * 72;
             }
             0x25 => {
                 self.timer_a_lo = value & 0x03;
                 let na = ((self.timer_a_hi as u64) << 2) | self.timer_a_lo as u64;
-                self.timer_a_period = (1024u64.saturating_sub(na)) * 4;
+                self.timer_a_period = (1024u64.saturating_sub(na)) * 72;
             }
-            0x26 => self.timer_b_period = (256u64.saturating_sub(value as u64)) * 64,
+            0x26 => self.timer_b_period = (256u64.saturating_sub(value as u64)) * 1152,
             // $20-$2F FM, $30+ already handled above where they are timers, $40-$BF FM.
             0x1C => {
                 // EOS flag reset (ymfm `ym2610::write_data`): the written bits mask and clear the ADPCM
@@ -295,31 +394,32 @@ impl Ym2610 {
             }
             0x20..=0x27 => {} // LFO / timer control (separately handled above)
             0x28..=0x2A => {
-                // OPN key on/off. The four low bits key the four slots of the low channel, the four high
-                // bits the slots of channel+3 (that is how OPN-A/B packs two channels per register).
+                // Key on/off, decoded exactly as ymfm does (`opn_registers_base::write`):
+                //   bits 0-1 = channel inside the bank, bit 2 = bank (channels 1-3 / 4-6),
+                //   bits 4-7 = operator mask. Bits 0-1 == 3 is not a channel and is ignored.
                 //
-                // Treating this as "bit 3 = channel" was wrong in a way that cost all sound: the KOF '98
-                // driver keys slots individually (`$28 = $06`, slots 2 and 3), which never set bit 3, so the
-                // counter stayed 0 and every channel stayed silent (peak 0 in the `audio` command). Any slot
-                // bit set now keys the channel; an all-zero nibble releases it.
-                let low = reg - 0x28;
-                for (ch, bits) in [(low, value & 0x0F), (low + 3, (value >> 4) & 0x0F)] {
-                    let on = bits != 0;
-                    let was = self.fm[ch].keyed;
-                    if on != was {
+                // The previous decode read bits 0-3 as "slots of channel N" and bits 4-7 as "slots of
+                // N+3". Every KOF '98 key-on therefore landed on channel 4 and only the first one
+                // registered, so FM stayed silent for a whole run except one note.
+                let ch_low = (value & 3) as usize;
+                if ch_low != 3 {
+                    let ch = ch_low + (((value >> 2) & 1) as usize) * 3;
+                    let mask = (value >> 4) & 0x0F;
+                    let on = mask != 0;
+                    if on != self.fm[ch].keyed {
                         self.stats.fm_keyons += on as u64;
                         self.fm[ch].keyed = on;
-                        for (op, slot) in [0, 1, 2, 3].iter().enumerate() {
-                            // Slots the driver did not ask for stay released, so a partial key-on sounds
-                            // the same way it does on hardware.
-                            let slot_on = bits & (1 << slot) != 0;
-                            self.fm[ch].ops[op].keyed = slot_on;
-                            self.fm[ch].ops[op].stage = if slot_on { 0 } else { 3 };
-                        }
-                    } else if on {
-                        // Same channel, different slots: keep the per-slot state in step.
-                        for (op, slot) in [0, 1, 2, 3].iter().enumerate() {
-                            self.fm[ch].ops[op].keyed = bits & (1 << slot) != 0;
+                    }
+                    for (op, slot) in [0, 1, 2, 3].iter().enumerate() {
+                        let slot_on = mask & (1 << slot) != 0;
+                        let o = &mut self.fm[ch].ops[op];
+                        if slot_on && !o.keyed {
+                            o.keyed = true;
+                            o.stage = 0; // attack
+                            o.phase = 0; // ymfm resets the phase on a key-on
+                        } else if !slot_on && o.keyed {
+                            o.keyed = false;
+                            o.stage = 3; // release
                         }
                     }
                 }
@@ -352,25 +452,39 @@ impl Ym2610 {
     pub fn tick(&mut self, cycles: u64) -> bool {
         self.now = cycles;
         let mut fired = false;
+        // Re-arm relative to *now*, as ymfm does (`update_timer` calls `ymfm_set_timer` with the
+        // period from the current time). Scheduling `due + period` catches up after a stall, so a
+        // driver that reads status -> resets the flag -> reads again saw the flag set again at once
+        // and polled ~167 times a second (MAME: ~1 per frame).
         if let Some(due) = self.timer_a_due {
             if cycles >= due {
-                self.timer_a_flag = true;
-                self.timer_a_due = Some(due + self.timer_a_period.max(1));
+                // ymfm sets the status bit only while the timer's IRQ is enabled
+                // (`engine_timer_expired`), but re-arms the timer regardless.
                 if self.timer_a_enabled {
+                    self.timer_a_flag = true;
                     fired = true;
                 }
+                self.timer_a_due = Some(cycles + self.timer_a_period.max(1));
             }
         }
         if let Some(due) = self.timer_b_due {
             if cycles >= due {
-                self.timer_b_flag = true;
-                self.timer_b_due = Some(due + self.timer_b_period.max(1));
                 if self.timer_b_enabled {
+                    self.timer_b_flag = true;
                     fired = true;
                 }
+                self.timer_b_due = Some(cycles + self.timer_b_period.max(1));
             }
         }
         fired
+    }
+
+    /// The IRQ is **level**: the Z80 takes an interrupt while either timer flag is set, and the
+    /// driver clears the flag by writing `$27`. `neogeorecomp/src/audio.c` does exactly this
+    /// (`int_pending = (status & 3) != 0` before every step). The old edge model asserted the line
+    /// once per expiry and the driver's main loop then had to poll status instead.
+    pub fn irq_line(&self) -> bool {
+        self.timer_a_flag || self.timer_b_flag
     }
 
     /// Bit 0 busy (never), bits 0/1 = timer A/B expired, bit 7 = the IRQ line. The flags stay set
@@ -389,9 +503,9 @@ impl Ym2610 {
         if self.timer_b_flag {
             v |= 0x02;
         }
-        if (self.timer_a_flag && self.timer_a_enabled)
-            || (self.timer_b_flag && self.timer_b_enabled)
-        {
+        if cycles < self.busy_until {
+            // The reference model keeps the busy bit clear (`audio.c`: "busy flag always clear"), and
+            // MAME's driver only ever reads `$00`-`$03` here. Kept for the rare build that polls it.
             v |= 0x80;
         }
         if std::env::var_os("KOF98_YM_TRACE").is_some() {
@@ -434,7 +548,7 @@ impl Ym2610 {
                 self.ssg_noise_period = (value & 0x1F) as u16 + 1;
                 self.ssg_noise = value & 0x1F != 0;
             }
-            7 => {}
+            7 => self.ssg_mixer = value,
             8..=10 => {
                 self.ssg_volume[reg - 8] = value & 0x0F;
                 if std::env::var_os("KOF98_YM_TRACE").is_some() {
@@ -498,6 +612,12 @@ impl Ym2610 {
 
     fn adpcm_level(&self, ch: usize) -> u8 {
         self.regs[1][0x08 + ch] & 0x1F
+    }
+
+    /// ADPCM-A global level (`$101`, bits 0..5). Like the per-channel level it is an *attenuation*:
+    /// both are XORed with their maximum before use (ymfm `adpcm_a_channel::output`).
+    fn adpcm_total_level(&self) -> u8 {
+        self.regs[1][0x01] & 0x3F
     }
 
     fn adpcm_pan(&self, ch: usize) -> u8 {
@@ -787,13 +907,9 @@ impl Ym2610 {
         c.signal = (c.signal + delta) & 0xFFF;
         let step = c.step as i32 + STEP_INC[(data & 7) as usize];
         c.step = step.clamp(0, 48) as usize;
-        // 12-bit two's complement, scaled into the mixer's 16-bit-ish range.
-        let s = if c.signal & 0x800 != 0 {
-            c.signal - 0x1000
-        } else {
-            c.signal
-        };
-        s << 3
+        // 12-bit accumulator, as `ymfm_adpcm` keeps it (the YM2610 wraps, like the MSM5205).
+        // The output formula lives in the mixer, which also has the level registers.
+        c.signal
     }
 
     /// One ADPCM-B sample, 16-bit accumulator.
@@ -832,7 +948,9 @@ impl Ym2610 {
         b.signal = (b.signal + delta).clamp(-32768, 32767);
         let step = b.step as i32 + STEP_INC[(data & 7) as usize];
         b.step = step.clamp(0, 48) as usize;
-        (b.signal as i64 * (level as i64) / 256) as i32
+        // ymfm `adpcm_b_channel::output`: `(result * level) >> (8 + rshift)` with rshift = 1 on the
+        // OPNB, i.e. /512, not /256.
+        (b.signal as i64 * (level as i64) / 512) as i32
     }
 
     /// Render `frames` stereo samples at 48 kHz from the currently programmed state.
@@ -866,9 +984,16 @@ impl Ym2610 {
         for _ in 0..samples_needed {
             let mut left = 0i32;
             let mut right = 0i32;
+            let mut mix_ssg = 0i32;
+            let mut mix_fm = 0i32;
+            let mut mix_a = 0i32;
+            let mut mix_b = 0i32;
 
-            // SSG: one step of each tone divider (clock/2, divided down to the output rate).
+            // SSG: the three square waves, gated by the mixer and scaled by ymfm's amplitude table
+            // (`ymfm_ssg.cpp` `s_amplitudes`). The old code emitted `volume*512 - 4096`, which is a
+            // DC-offset square, and only when the volume register was non-zero — i.e. inverted.
             let ssg_div = (CLOCK / 2) / FM_RATE;
+            let noise_state = self.ssg_noise as u32;
             for ch in 0..3 {
                 let t = &mut self.ssg[ch];
                 t.counter = t.counter.wrapping_add(ssg_div);
@@ -877,37 +1002,63 @@ impl Ym2610 {
                     t.counter -= period;
                     t.level = !t.level;
                 }
-                if t.level && self.ssg_volume[ch] > 0 {
-                    let v = ((self.ssg_volume[ch] as i32) * 512) - 4096;
-                    left += v;
-                    right += v;
+                let tone_on = (((self.ssg_mixer >> ch) & 1) as u32) | (t.level as u32);
+                let noise_on = (((self.ssg_mixer >> (ch + 3)) & 1) as u32) | noise_state;
+                if (noise_on & tone_on) == 0 {
+                    continue;
                 }
+                let volume = (self.ssg_volume[ch] as usize) * 2;
+                let volume = if volume != 0 { volume | 1 } else { 0 };
+                let v = SSG_AMPLITUDES[volume] as i32;
+                left += v;
+                right += v;
+                mix_ssg += v;
             }
 
-            // FM: six channels.
-            for ch in 0..3 {
-                let v = self.fm_channel(ch);
+            // FM: the YM2610 has four channels. Six were allocated (YM2610B has six), but channel 4
+            // is the last one the MVS chip can address, so rendering only 0..3 dropped it entirely.
+            //
+            // `>> 3` matches ymfm's scale: an operator is 14-bit (+-8191) and the four-op sum is
+            // shifted right by one before panning (`m_fm.output(..., 1, 32767, ...)`), so a channel is
+            // +-16382. Our operator output is +-32767, i.e. 4x, plus the missing >>1 = 8x.
+            for ch in 0..4 {
+                let v = self.fm_channel(ch) >> 3;
                 let pan = self.fm[ch].pan;
                 if pan & 0x80 != 0 {
                     left += v;
+                    mix_fm += v;
                 }
                 if pan & 0x40 != 0 {
                     right += v;
+                    mix_fm += v;
                 }
             }
 
             // ADPCM-A: clocked every fourth FM sample.
             if self.adpcm_a_div == 0 {
+                // ymfm `adpcm_a_channel::output`: both levels are attenuations, so they are XORed
+                // with their maximum. `vol >= 63` is silence. The volume is a multiplier plus a
+                // shift, and the 12-bit accumulator is sign-extended and scaled 16x.
+                let total = self.adpcm_total_level() as i32;
                 for ch in 0..6 {
-                    let v = self.adpcm_a_step(ch, adpcm_rom);
+                    let acc = self.adpcm_a_step(ch, adpcm_rom);
+                    let instr = self.adpcm_level(ch) as i32;
+                    let vol = (instr ^ 0x1F) + (total ^ 0x3F);
+                    if vol >= 63 {
+                        continue;
+                    }
+                    let mul = 15 - (vol & 7);
+                    let shift = 5 + (vol >> 3);
+                    let signed = (((acc << 4) as u16) as i16) as i32;
+                    let v = ((signed * mul) >> shift) & !3;
                     let pan = self.adpcm_pan(ch);
-                    let level = self.adpcm_level(ch) as i32;
-                    let v = v * (level + 1) / 32;
                     if pan & 2 != 0 {
                         left += v;
+                        mix_a += v;
                     }
                     if pan & 1 != 0 {
                         right += v;
+                        mix_a += v;
                     }
                 }
             }
@@ -919,11 +1070,22 @@ impl Ym2610 {
                 let pan = self.adpcm_b_regs[0x01];
                 if pan & 0x80 != 0 {
                     left += v;
+                    mix_b += v;
                 }
                 if pan & 0x40 != 0 {
                     right += v;
+                    mix_b += v;
                 }
             }
+
+            self.stats.peak_ssg = self.stats.peak_ssg.max(mix_ssg.abs());
+            self.stats.peak_fm = self.stats.peak_fm.max(mix_fm.abs());
+            self.stats.peak_adpcm_a = self.stats.peak_adpcm_a.max(mix_a.abs());
+            self.stats.peak_adpcm_b = self.stats.peak_adpcm_b.max(mix_b.abs());
+            self.stats.live_ssg += (mix_ssg != 0) as u64;
+            self.stats.live_fm += (mix_fm != 0) as u64;
+            self.stats.live_adpcm_a += (mix_a != 0) as u64;
+            self.stats.live_adpcm_b += (mix_b != 0) as u64;
 
             out.push(left.clamp(-32768, 32767) as i16);
             out.push(right.clamp(-32768, 32767) as i16);
@@ -982,12 +1144,18 @@ mod tests {
     #[test]
     fn adpcm_a_key_on_plays_the_sample_rom() {
         // Channel 0: key on, start 0, end just past a few bytes, both ears at full level.
+        // `$101` is the ADPCM-A *total* level and it is an attenuation: it must be written to its
+        // maximum (`$3F`) or `(total ^ $3F)` keeps the whole engine silent. ymfm leaves it at 0, and
+        // KOF '98 writes exactly `$101 = $3F` once, so the test has to do the same.
         let mut ym = Ym2610::new();
+        reg(&mut ym, 2, 0x01, 0x3F); // total level = loudest
         reg(&mut ym, 2, 0x10, 0x00); // start low
         reg(&mut ym, 2, 0x18, 0x00); // start high
         reg(&mut ym, 2, 0x20, 0x0F); // end low
         reg(&mut ym, 2, 0x28, 0x00); // end high
-        reg(&mut ym, 2, 0x08, 0xDF); // pan L+R, instrument level 0x1F (the reset default)
+                                     // The per-channel level/pan registers reset to $DF (centred, loudest), so this is a no-op
+                                     // that documents the default rather than a required write.
+        reg(&mut ym, 2, 0x08, 0xDF);
         reg(&mut ym, 2, 0x00, 0x01); // key on channel 0
         assert_eq!(ym.stats.adpcm_a_keyons, 1);
 
@@ -1058,6 +1226,7 @@ mod tests {
     #[test]
     fn adpcm_a_start_register_counts_256_byte_units() {
         let mut ym = Ym2610::new();
+        reg(&mut ym, 2, 0x01, 0x3F); // total level = loudest (see the test above)
         reg(&mut ym, 2, 0x10, 0x01); // start low = 1 -> offset 256
         reg(&mut ym, 2, 0x18, 0x00);
         reg(&mut ym, 2, 0x20, 0x40); // end low = 0x40 -> bound 0x4100
@@ -1081,25 +1250,29 @@ mod tests {
     #[test]
     fn fm_key_on_sounds() {
         let mut ym = Ym2610::new();
-        // All four operators: multiple 1, no attenuation, fast attack, algorithm 7 (additive).
-        for (i, op_reg) in [0x30u8, 0x34, 0x38, 0x3C].iter().enumerate() {
-            reg(&mut ym, 0, *op_reg, 0x01); // DT=0, MULTI=1
-            reg(&mut ym, 0, 0x40 + i as u8, 0x00); // TL = loudest
-            reg(&mut ym, 0, 0x50 + i as u8, 0x1F); // AR = fastest
-            reg(&mut ym, 0, 0x60 + i as u8, 0x00); // DR
-            reg(&mut ym, 0, 0x70 + i as u8, 0x00); // SR
-            reg(&mut ym, 0, 0x80 + i as u8, 0x0F); // SL=0, RR=15
+        // Channel 0's four operators: the register stride is `base + op*4 + ch`, so channel 0 uses
+        // $30/$34/$38/$3C, $40/$44/$48/$4C, ... (`+1` addresses belong to channel 1).
+        for op in 0..4usize {
+            let o = (op * 4) as u8;
+            reg(&mut ym, 0, 0x30 + o, 0x01); // DT=0, MULTI=1
+            reg(&mut ym, 0, 0x40 + o, 0x00); // TL = loudest
+            reg(&mut ym, 0, 0x50 + o, 0x1F); // AR = fastest
+            reg(&mut ym, 0, 0x60 + o, 0x00); // DR
+            reg(&mut ym, 0, 0x70 + o, 0x00); // SR
+            reg(&mut ym, 0, 0x80 + o, 0x0F); // SL=0, RR=15
         }
         reg(&mut ym, 0, 0xA0, 0x69); // F-Num low
         reg(&mut ym, 0, 0xA4, 0x22); // block 4, F-Num high
         reg(&mut ym, 0, 0xB4, 0xC0); // pan L+R
         reg(&mut ym, 0, 0xB0, 0x07); // algorithm 7 (key on is *not* here on this chip)
-        reg(&mut ym, 0, 0x28, 0x08); // $28 bit 3 = key on channel 1
+                                     // `$28`: bits 0-1 = channel, bit 2 = bank, bits 4-7 = operator mask (ymfm's decode).
+        reg(&mut ym, 0, 0x28, 0xF0); // all four operators of channel 1
         assert_eq!(ym.stats.fm_keyons, 1, "the $28 key-on register must count");
-        // Bit 7 of the same register keys the *high* channel (4), and clearing it releases.
-        reg(&mut ym, 0, 0x28, 0x88);
+        // Bit 2 selects the second bank: channel 4, same operator mask.
+        reg(&mut ym, 0, 0x28, 0xF4);
         assert_eq!(ym.stats.fm_keyons, 2);
-        reg(&mut ym, 0, 0x28, 0x08);
+        // Mask 0 is a key-off and must not count as a key-on.
+        reg(&mut ym, 0, 0x28, 0x00);
         assert_eq!(ym.stats.fm_keyons, 2, "key-off must not count as a key-on");
 
         let mut out = Vec::new();
@@ -1117,6 +1290,10 @@ mod tests {
         reg(&mut ym, 0, 0x00, 0x10); // tone period low
         reg(&mut ym, 0, 0x01, 0x00); // tone period high
         reg(&mut ym, 0, 0x08, 0x0F); // channel A volume
+                                     // `$07` is the mixer: its bits are *disable* flags, so `$38` leaves the three tone channels
+                                     // on and the three noise channels off (ymfm: `(noise_disable | noise_state) &
+                                     // (tone_disable | tone_state)`). Leaving it at 0 enables noise too and the AND gate stays low.
+        reg(&mut ym, 0, 0x07, 0x38);
         let mut out = Vec::new();
         ym.render(&[], 480, &mut out);
         assert!(

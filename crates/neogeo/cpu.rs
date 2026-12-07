@@ -541,15 +541,23 @@ impl M68k {
     }
 
     fn group0(&mut self, bus: &mut impl Bus, opcode: u16) -> Result<u32, CpuError> {
-        // MOVEP (`$0xxx` with bit 8 set): its bits 7..6 are the direction/size, not an arithmetic
-        // size, so it has to be recognised before the size field is decoded.
-        if opcode & 0x0100 != 0 {
+        // MOVEP (`$0xxx` with bit 8 set **and** mode 001): its bits 7..6 are the direction/size, not
+        // an arithmetic size, so it has to be recognised before the size field is decoded.
+        //
+        // The mode check is what separates it from the bit-operation group. Both have bit 8 set, but
+        // only MOVEP uses `001` as the addressing mode; the dynamic bit ops use modes 000 and 010-111
+        // (`001` is not encodable for them precisely because MOVEP owns it). Testing bit 8 alone
+        // decoded `BTST D0,D1` (`$0101`) as MOVEP: it ate the next word as a displacement, loaded
+        // D0 from it and never touched Z — which spun KOF '98's character-select loop at `$0293C6`
+        // forever and left the screen black.
+        if opcode & 0x0100 != 0 && (opcode >> 3) & 7 == 1 {
             return self.movep(bus, opcode);
         }
-        // The bit-operation group (BTST/BCHG/BCLR/BSET, bits 11..9 = 4) does **not** use the size
-        // field either: bits 7..6 encode the operation. `BSET #1,(A4)` (`$08D4`) is the one KOF '97
-        // hits at `$A0132`.
-        if (opcode >> 9) & 7 == 4 {
+        // The bit-operation group (BTST/BCHG/BCLR/BSET) does **not** use the size field either:
+        // bits 7..6 encode the operation. Two encodings select it: the immediate form (bits 11..9 =
+        // 100, i.e. `$08xx`) and the dynamic register form (bit 8 set, not MOVEP). `BSET #1,(A4)`
+        // (`$08D4`) is the one KOF '97 hits at `$A0132`; `BTST D0,D1` (`$0101`) is KOF '98's pick loop.
+        if opcode & 0x0100 != 0 || (opcode >> 9) & 7 == 4 {
             return self.bit_ops(bus, opcode);
         }
         let size = match (opcode >> 6) & 3 {
@@ -785,7 +793,10 @@ impl M68k {
     fn movep(&mut self, bus: &mut impl Bus, opcode: u16) -> Result<u32, CpuError> {
         let dn = ((opcode >> 9) & 7) as usize;
         let opmode = (opcode >> 6) & 3;
-        let an = ((opcode >> 3) & 7) as usize;
+        // `An` is the low three bits; bits 5..3 are the addressing mode and are always 001 for MOVEP.
+        // Reading them instead of the register field chose the wrong address register (the old,
+        // invalid test encoding `$01C0` hid this because its mode field happened to be 0 = A0).
+        let an = (opcode & 7) as usize;
         let disp = self.fetch16(bus)? as i16 as i32 as u32;
         let addr = self.a[an].wrapping_add(disp);
         let long = opmode & 1 != 0;
@@ -2312,6 +2323,32 @@ mod tests {
     }
 
     #[test]
+    fn btst_register_form_is_not_movep() {
+        // `BTST Dn,Dm` (`$0101` for D0,D1) has bit 8 set like MOVEP, but its mode field is 000, not
+        // 001. Decoding it as MOVEP made it read the following word as a displacement, write a value
+        // into Dn and leave Z alone. KOF '98's character-select loop is `BTST D0,D1` at `$0293C6`
+        // followed by `BEQ`; with the wrong decode the branch never looked at the bit, the loop never
+        // exited and the screen stayed black.
+        let mut cpu = M68k::new();
+        let mut ram = Ram::new();
+        // MOVEQ #2,D1 ; MOVEQ #1,D0 ; BTST D0,D1  -> D1 bit 1 is set, D0 untouched.
+        run(&mut cpu, &mut ram, &[0x7202, 0x7001, 0x0101]).unwrap();
+        assert!(!cpu.flag(FLAG_Z), "bit 1 of D1 ($0002) is set");
+        assert_eq!(
+            cpu.d[0], 1,
+            "BTST must not modify D0 (MOVEP would have loaded it)"
+        );
+        assert_eq!(cpu.d[1], 2, "BTST must not modify D1");
+
+        // Same instruction with D0 = 2 tests a clear bit: Z set, D0 still untouched.
+        let mut cpu = M68k::new();
+        let mut ram = Ram::new();
+        run(&mut cpu, &mut ram, &[0x7202, 0x7002, 0x0101]).unwrap();
+        assert!(cpu.flag(FLAG_Z), "bit 2 of D1 ($0002) is clear");
+        assert_eq!(cpu.d[0], 2, "BTST must not modify D0");
+    }
+
+    #[test]
     fn bcd_arithmetic_carries_like_the_hardware() {
         // The MVS BIOS does its calendar arithmetic in BCD (`SBCD` at `$C1180C`), so these three
         // operations have to be right, including the X carry chain and the "Z is only cleared" rule.
@@ -2397,9 +2434,9 @@ mod tests {
             &[
                 0x41F8, 0x0400, // LEA $0400,A0
                 0x203C, 0x1122, 0x3344, // MOVE.L #$11223344,D0
-                0x01C0, 0x0002, // MOVEP.L D0,($0002,A0)
+                0x01C8, 0x0002, // MOVEP.L D0,($0002,A0)  (mode field 001)
                 0x4280, // CLR.L D0
-                0x0140, 0x0002, // MOVEP.L ($0002,A0),D0
+                0x0148, 0x0002, // MOVEP.L ($0002,A0),D0
             ],
         )
         .unwrap();

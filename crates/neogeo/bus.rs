@@ -548,6 +548,14 @@ impl Mvs {
             *self.cart.program.get(offset as usize).unwrap_or(&0)
         }
     }
+
+    /// The last eight addresses the 68000 fetched from, oldest first. Every 16-bit fetch is pushed
+    /// (operand words included), so this is a short trace of where the current instruction came
+    /// from — enough to tell "entered this loop at its top" from "jumped into the middle".
+    /// Allocates, so call it only when a diagnostic is actually reporting.
+    pub fn pc_history(&self) -> Vec<u32> {
+        self.pc_hist.to_vec()
+    }
 }
 
 impl Bus for Mvs {

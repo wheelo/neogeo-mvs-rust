@@ -935,8 +935,10 @@ impl Z80 {
                 12
             }
             0x41 | 0x49 | 0x51 | 0x59 | 0x61 | 0x69 | 0x71 | 0x79 => {
-                // OUT (C),r
+                // OUT (C),r. The high address byte is B, exactly as for `IN r,(C)`; the Neo Geo
+                // recovers the sound-ROM bank from it (`neogeorecomp/src/audio.c` `port_high`).
                 let v = self.get_r(((op >> 3) & 7) as usize);
+                self.port_high = self.b;
                 bus.port_out(((self.b as u16) << 8) | self.c as u16, v);
                 12
             }

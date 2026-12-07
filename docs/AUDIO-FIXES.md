@@ -311,3 +311,69 @@ KOF98_SND_TRACE=1   # Z80 command/vector entries
 KOF98_KEYLOG=1 KOF98_KEYTEST="19:10:300,20:12:300" open dist/macos/kof98-rust.app
 # → "audio board peak N at T s" every ~2 s
 ```
+
+## 11. The reference that settled the semantics (`kof98recomp` / `ymfm`)
+
+`danilopaulinodasilva/kof98recomp` runs KOF '98 as native code on a C model of the board, and its
+toolkit (`neogeorecomp`) is the closest thing to a second opinion on this hardware. Two files matter:
+
+* `neogeorecomp/src/audio.c` — the Z80, the latches, and **its own** timer/status/IRQ model;
+* `neogeorecomp/src/ym2610.cpp` — a thin wrapper over **ymfm** (the same BSD-3 code MAME vendors),
+  `OPN_FIDELITY_MED`, mixed as `FM[0]+SSG` and `FM[1]+SSG` then clamped to 16 bits.
+
+Everything below is from those two files plus `games/mame/3rdparty/ymfm/src/ymfm_opn.cpp` and
+`ymfm_fm.ipp`/`ymfm_adpcm.cpp`/`ymfm_ssg.cpp`; each item was measured on this board afterwards.
+
+### 11.1 Timers (the one that silenced the music)
+
+| | value |
+|---|---|
+| timer A period | `(1024 - (($24 << 2) \| ($25 & 3))) * 24 * 6` **chip** clocks = `* 72` Z80 clocks |
+| timer B period | `16 * (256 - $26) * 24 * 6` = `* 1152` Z80 clocks |
+| load | bits 0/1; arms only on the **rise** of the bit, writing 0 **stops** the timer |
+| enable | bits 2/3; the status bit is set only while the timer's IRQ is enabled |
+| reset flag | bits 4/5 |
+| bits 6/7 | CSM / multi-frequency — **not** load bits |
+
+The model had `*4` / `*64` (18x too fast), so the driver was interrupted ~3000x/s and spent the run
+polling `$27` (204,969 writes over 68 s where MAME does 175). After the fix: `$27` 9,949 writes, the
+driver reaches its sequencer, `$28` carries `$F1` key-ons and FM becomes audible.
+
+The IRQ is **level** (`int_pending = (status & 3) != 0` before each Z80 step), the status **busy bit
+is always clear** in the reference, and the NMI is **edge**-triggered on the rise of
+(enabled && command pending).
+
+### 11.2 Key-on and channel layout
+
+`$28` = bits 0-1 channel, bit 2 bank (0 → channels 1-3, 1 → channels 4-6), bits 4-7 operator mask;
+bits 0-1 == 3 is not a channel. Channel 4 is reached through the **upper bank** (`$1A0`…), which the
+renderer used to skip entirely (`for ch in 0..3` on a 4-channel chip).
+
+### 11.3 Levels (why it clipped, then why it went quiet)
+
+* FM: an operator is 14-bit (±8191) and a channel's four-operator sum is shifted right by one before
+  panning (`m_fm.output(..., 1, 32767, ...)`); operators with `algorithm` 7 add.
+* ADPCM-A: the per-channel level/pan registers **reset to `$DF`** (centred, loudest) and KOF '98 never
+  writes them — only `$101 = $3F`, the global level. Both levels are attenuations:
+  `vol = (instr ^ $1F) + (total ^ $3F)`, silent at `vol >= 63`,
+  `value = ((int16(acc << 4) * (15 - (vol & 7))) >> (5 + (vol >> 3))) & ~3`.
+* ADPCM-B: `(signal * level) >> 9` on the OPNB (`>> (8 + rshift)`, `rshift = 1`), and pan is bits 7/6
+  of `$11` — pan 0 is silence.
+* SSG: the 32-entry `s_amplitudes` table (0, 32, 78 … 16382) indexed by `volume*2 | 1`, gated by
+  `(noise_disable | noise_state) & (tone_disable | tone_state)` from `$07` (its bits are **disable**
+  flags, so a tone channel needs its noise bit set, e.g. `$07 = $38`).
+
+### 11.4 Z80 side
+
+* `OUT (C),r` puts **B** on the high address byte, exactly like `IN r,(C)`; sound-ROM bank selects read
+  it. `IN A,(n)`/`OUT (n),A` put **A** there.
+* Switching the Z80's ROM (BIOS SM1 ↔ cartridge M1) restarts the Z80 from its reset vector.
+
+### 11.5 What is still not ymfm
+
+The FM here is a functional synth (sine table + dB envelope), not ymfm's log-sine/exp attenuation
+tables, so the *timbre* differs even when the notes and levels line up. Linking ymfm is not an option
+for this crate (no dependencies, `cargo build --offline`), so a faithful FM means porting
+`attenuation_to_volume` + `envelope_attenuation` + the phase/feedback loop. MAME's Lua register taps
+segfault on this machine, so a per-register A/B against MAME was not possible either; the numbers
+above come from the reference sources and from this board's own counters.

@@ -983,6 +983,59 @@ fn dump_sprite_tables(mvs: &Mvs) {
     }
 }
 
+/// `KOF98_REGS_AT=<frame>[,...]` / `KOF98_REGS_AT_PC=<hex>[,...]`: print the 68k register file.
+///
+/// A PC histogram says *where* a stall lives; the registers say *why*. `A5` is printed together with
+/// the long at `$2796(A5)` because the KOF '98 character-select loop reads that cell — and whether
+/// that address is the one the routine means is exactly the kind of assumption this probe settles.
+/// The PC form fires once per address, on entry to that 16-byte bucket.
+fn dump_regs(cpu: &M68k, mvs: &Mvs, note: &str) {
+    eprintln!("[regs] {note}: pc=${:06x} sr=${:04x}", cpu.pc, cpu.sr);
+    eprintln!(
+        "  D0-7 [{:08x},{:08x},{:08x},{:08x},{:08x},{:08x},{:08x},{:08x}]",
+        cpu.d[0], cpu.d[1], cpu.d[2], cpu.d[3], cpu.d[4], cpu.d[5], cpu.d[6], cpu.d[7],
+    );
+    eprintln!(
+        "  A0-7 [{:08x},{:08x},{:08x},{:08x},{:08x},{:08x},{:08x},{:08x}]",
+        cpu.a[0], cpu.a[1], cpu.a[2], cpu.a[3], cpu.a[4], cpu.a[5], cpu.a[6], cpu.a[7],
+    );
+    let addr = cpu.a[5].wrapping_add(0x2796);
+    if (0x100_000..0x110_000).contains(&addr) {
+        let i = (addr - 0x100_000) as usize;
+        if i + 4 <= mvs.work_ram.len() {
+            let v = u32::from_be_bytes([
+                mvs.work_ram[i],
+                mvs.work_ram[i + 1],
+                mvs.work_ram[i + 2],
+                mvs.work_ram[i + 3],
+            ]);
+            eprintln!(
+                "  (A5+$2796) = ${addr:06x} -> ${v:08x} (low byte ${:02x})",
+                v & 0xFF
+            );
+        }
+    }
+    eprintln!("  last fetches (oldest..newest) {:06x?}", mvs.pc_history());
+}
+
+fn parse_frames(spec: &str) -> Vec<usize> {
+    spec.split(',')
+        .filter_map(|x| x.trim().parse::<usize>().ok())
+        .collect()
+}
+
+fn parse_addresses(spec: &str) -> Vec<u32> {
+    spec.split(',')
+        .filter_map(|x| {
+            u32::from_str_radix(
+                x.trim().trim_start_matches("0x").trim_start_matches('$'),
+                16,
+            )
+            .ok()
+        })
+        .collect()
+}
+
 /// Boot the board and render `--frames` frames of what the **sound board** actually produces.
 ///
 /// The YM2610 is register-driven: the Z80 has to keep writing it while the samples are pulled, so
@@ -1016,6 +1069,9 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
     let per_frame = (crate::audio::SAMPLE_RATE as f64 / 59.19).round() as usize;
     let mut pcm: Vec<i16> = Vec::with_capacity(frames * per_frame * 2);
     let mut since = 0u64;
+    // Cycles left over from the previous frame that did not fill a whole 48 kHz sample. Carrying
+    // them keeps the long-run rate exact: one board frame is 202780 / 250 = 811.12 samples.
+    let mut audio_carry = 0u64;
     const FRAME_CYCLES: u64 = crate::bus::FRAME_CYCLES;
 
     // `KOF98_PC_SAMPLE=<frame>`: over that one frame, count how often each 256-byte page of the 68k
@@ -1034,6 +1090,27 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
     let state_every = std::env::var("KOF98_STATE_EVERY")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok());
+    // `KOF98_REGS_AT=<frame>[,...]`: dump the register file after those frames.
+    // `KOF98_REGS_AT_PC=<hex>[,...]`: dump once when the 68k enters that 16-byte bucket.
+    let regs_at = std::env::var("KOF98_REGS_AT")
+        .map(|s| parse_frames(&s))
+        .unwrap_or_default();
+    let regs_pc: Vec<u32> = std::env::var("KOF98_REGS_AT_PC")
+        .map(|s| parse_addresses(&s).into_iter().map(|a| a & !0xF).collect())
+        .unwrap_or_default();
+    // `KOF98_REGS_FROM=<frame>`: ignore PC hits before this frame, so a probe aimed at a loop that
+    // also runs during boot reports the state that matters (the stall), not the first boot-time hit.
+    let regs_from = std::env::var("KOF98_REGS_FROM")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    // `KOF98_REGS_HITS=<n>`: how many times each `KOF98_REGS_AT_PC` bucket may report (default 1).
+    // Raise it to watch a loop's registers evolve one iteration at a time.
+    let regs_hits_max = std::env::var("KOF98_REGS_HITS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(1);
+    let mut regs_pc_hit = vec![0usize; regs_pc.len()];
     // `KOF98_POKE=<addr>:<val>[,...]` (hex): per-frame debug writes, like the MAME cheat files.
     let pokes: Vec<(u32, u8)> = std::env::var("KOF98_POKE")
         .ok()
@@ -1092,6 +1169,24 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
                     cpu.a[0], cpu.a[1], cpu.a[2], cpu.a[3], cpu.a[4], cpu.a[5], cpu.a[6], cpu.a[7],
                 );
             }
+            if !regs_pc.is_empty() && board_frame >= regs_from {
+                let bucket = cpu.pc & !0xF;
+                for (i, &want) in regs_pc.iter().enumerate() {
+                    if regs_pc_hit[i] < regs_hits_max && bucket == want {
+                        regs_pc_hit[i] += 1;
+                        dump_regs(
+                            &cpu,
+                            &mvs,
+                            &format!(
+                                "frame {board_frame}, PC in ${want:06x}..${:06x} (hit {}/{})",
+                                want + 0xF,
+                                regs_pc_hit[i],
+                                regs_hits_max
+                            ),
+                        );
+                    }
+                }
+            }
             let step = cycles.max(4) as u64;
             since += step;
             mvs.cycles += step;
@@ -1116,7 +1211,24 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
                 audio_done += n * CYCLES_PER_48K;
             }
         }
+        // Flush the tail of this frame (and the carry from the last one). The chunked loop above
+        // stops at the last whole `AUDIO_CHUNK`, so without this every frame lost its final ~11
+        // samples and the audio ran ~1.4% slow. The old code appended a whole extra `per_frame`
+        // here instead, which doubled the length and halved the pitch.
+        {
+            let pending = (since - audio_done) + audio_carry;
+            let n = pending / CYCLES_PER_48K;
+            if n > 0 {
+                pcm.extend_from_slice(&mvs.render_audio(&set, n as usize));
+                audio_carry = pending - n * CYCLES_PER_48K;
+            } else {
+                audio_carry = pending;
+            }
+        }
         since = 0;
+        if regs_at.contains(&board_frame) {
+            dump_regs(&cpu, &mvs, &format!("frame {board_frame}"));
+        }
         if !shots.is_empty() && shots.contains(&board_frame) {
             let p = std::path::Path::new(&shots_dir).join(format!("f{board_frame:04}.png"));
             match render_frame_png(&mvs, &set, &p) {
@@ -1139,13 +1251,14 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
                     mvs.pads1.coin,
                 );
                 eprintln!(
-                    "[snd] f{board_frame}: fdba($FDBA)={:02x} reply={:02x} rep_reads={} status_reads={} fa1d={:02x} fa1e={:04x}",
+                    "[snd] f{board_frame}: fdba($FDBA)={:02x} reply={:02x} rep_reads={} status_reads={} fa1d={:02x} fa1e={:04x} fd18={:02x}",
                     mvs.sound.ram_byte(0xFDBA),
                     mvs.sound.reply(),
                     mvs.sound_reply_reads,
                     mvs.sound_status_reads,
                     mvs.sound.ram_byte(0xFA1D),
                     u16::from_le_bytes([mvs.sound.ram_byte(0xFA1E), mvs.sound.ram_byte(0xFA1F)]),
+                    mvs.sound.ram_byte(0xFD18),
                 );
             }
         }
@@ -1186,19 +1299,13 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
                 pages.iter().sum::<u64>()
             );
             for &i in idx.iter().take(12) {
-                eprintln!(
-                    "  ${:06x}..${:06x}: {}",
-                    i * 0x10,
-                    i * 0x10 + 0xF,
-                    pages[i]
-                );
+                eprintln!("  ${:06x}..${:06x}: {}", i * 0x10, i * 0x10 + 0xF, pages[i]);
             }
         }
         mvs.raise_vblank();
         if let Some(level) = mvs.pending_irq() {
             cpu.interrupt(&mut mvs, level);
         }
-        pcm.extend(mvs.render_audio(&set, per_frame));
         if let Some(script) = &script {
             let (p1, _p2) = script.pads(board_frame);
             mvs.set_p1_bits(p1.port_bits());
@@ -1375,6 +1482,31 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
         "ym2610 writes: SSG {}, FM {} (key-ons {}), ADPCM-A {} (key-ons {}), ADPCM-B {} (key-ons {})",
         st.ssg, st.fm, st.fm_keyons, st.adpcm_a, st.adpcm_a_keyons, st.adpcm_b, st.adpcm_b_keyons
     );
+    println!(
+        "ym2610 levels: SSG peak {} live {}, FM peak {} live {}, ADPCM-A peak {} live {}, ADPCM-B peak {} live {}",
+        st.peak_ssg, st.live_ssg, st.peak_fm, st.live_fm,
+        st.peak_adpcm_a, st.live_adpcm_a, st.peak_adpcm_b, st.live_adpcm_b
+    );
+    {
+        let mut vals: Vec<(u8, u64)> = (0..256u16)
+            .map(|i| (i as u8, st.keyon_vals[i as usize]))
+            .filter(|&(_, n)| n > 0)
+            .collect();
+        vals.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+        let top: Vec<String> = vals
+            .iter()
+            .take(8)
+            .map(|&(v, n)| format!("${v:02x}×{n}"))
+            .collect();
+        println!(
+            "ym2610 $28 values: {}",
+            if top.is_empty() {
+                "none".to_string()
+            } else {
+                top.join(" ")
+            }
+        );
+    }
     println!(
         "audio: {frames} frames -> {} samples @ {} Hz stereo, peak {peak}, rms {rms:.1}, {non_zero} non-zero",
         pcm.len() / 2,

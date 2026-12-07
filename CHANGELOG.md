@@ -5,6 +5,41 @@ Dates are the day the change landed in this tree. This project ships **no game d
 ## [Unreleased]
 
 ### Fixed
+- **Sound board aligned with the `kof98recomp` reference (`neogeorecomp/src/audio.c`) and `ymfm`.**
+  The core modules here are the same code as `portable-kof98`; this brings the audio work over
+  (`docs/AUDIO-FIXES.md` section 11 records the semantics):
+
+  - **Timer A/B periods were 18x too short.** ymfm arms `(1024 - value) * 24 * 6` chip clocks (8 MHz)
+    and timer B `* 16`; in Z80 clocks that is `(1024-value) * 72` and `(256-value) * 1152`, not `*4`
+    and `*64`. The driver was interrupted ~3000x/s and polled `$27` 204,969 times over 68 s (MAME:
+    175), so it never ran its sequencer. It now keys FM (`$28 = $F1`, key-on 16) and FM is audible.
+  - **`$27`**: load on the rise of bits 0/1, stop when they clear, flags on 4/5, bits 6/7 are
+    CSM/multi-frequency; a status bit exists only while that timer's IRQ is enabled.
+  - **`$28`**: bits 0-1 channel, bit 2 bank, bits 4-7 operator mask, and channel 4 (upper bank) is now
+    mixed instead of stopping at channel 3 — a YM2610 has four FM channels.
+  - **ADPCM-A**: per-channel level/pan reset to `$DF` (as ymfm does; KOF '98 only writes `$101 = $3F`),
+    both levels treated as attenuations, and ymfm's mul/shift output formula.
+  - **Levels**: FM scaled to ymfm's 14-bit operator and per-channel `>>1` (the mix used to clip at
+    32,768), ADPCM-B `>>9`, SSG from ymfm's 32-entry amplitude table gated by the `$07` mixer.
+  - **NMI** is edge-triggered on (enabled && command pending); `OUT (C),r` publishes B as the high port
+    byte so the ROM bank select reads the right value.
+  - **`audio` wrote two frames of PCM per board frame** (a leftover extra render doubled the length and
+    halved the pitch); one frame now produces 811.13 samples, with a carry for the remainder.
+  - **`capi::tick`** uses `FRAME_CYCLES` (202,780) instead of the stale 200,000, so the board no longer
+    runs 1.4% slow.
+
+  Measured on a 3300-frame coin+start+A run: FM peak 0 → 10,978 (315k live samples), ADPCM-A peak
+  14,600, mix peak 10,752 with no clipping, rms 366 → 1,155, and 7-13 s of the run matches MAME's RMS
+  (2.2-3.7k against 3.0-3.8k). Tests 95/95, `selftest` 24/24.
+- **`BTST Dn,Dm` was executed as `MOVEP`** (carried over with `cpu.rs`): the group-0 dispatcher keyed
+  on bit 8 alone, while MOVEP also needs mode `001`, so KOF '98's pick loop at `$0293C6` never saw its
+  bit and the screen stayed black. This tree now reaches the character select and a live match.
+
+### Added
+- **`KOF98_REGS_AT` / `KOF98_REGS_AT_PC` (+ `_FROM` / `_HITS`)** and `Mvs::pc_history`: the register
+  probe that found the `BTST`/`MOVEP` bug, carried over with `cli.rs`/`bus.rs`.
+
+### Fixed
 - **Player-1 byte reads were byte-swapped.** `read8($300000)` returned the **high** byte of the 16-bit pad
   word (start/coin) instead of the joystick + A/B/C/D byte the game reads there (reference `io.c`:
   `$300000` even → `~p1`; `$300001`/`$340001` are DIPs). So every direction/button read was garbage —
