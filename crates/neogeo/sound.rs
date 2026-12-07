@@ -323,6 +323,12 @@ impl Sound {
             self.step_clock = cpu.cycles;
             self.step_pc = cpu.pc;
             self.step_sp = cpu.sp;
+            // `KOF98_SND_EVENTS`: at `$1C65` the music interpreter has just fetched a script byte into A
+            // and is about to test it against `$FF` (end of script). Logging it shows the script the
+            // driver is actually running, and whether it ends immediately.
+            if cpu.pc == 0x1C65 && self.event_count < 20_000 {
+                self.event("OP", cpu.cycles, cpu.a as u16);
+            }
             let outcome = cpu.step(self);
             self.z80 = cpu;
             if self.z80.irq_taken != irq_before {

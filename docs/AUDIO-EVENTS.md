@@ -296,3 +296,86 @@ streamer runs. The instrument is already in place — add the address to the `vi
 (`$71`, `$7F`, `$3C`, `$C4`) only take that path when the byte is below `$20`; `$0175` sends
 everything else to `$017C`. The table walk still works for the small values (`$07 → $1064`,
 `$09 → $1079`), which is what the earlier note relied on.
+
+## 9. Inside the M1 music engine (and the number that explains "sparse")
+
+§8 showed the song streamer never writes its ring. This section goes one level up and measures the
+engine that *is* running, because that is where the audible output comes from.
+
+### 9.1 The interpreter
+
+```
+$1C4F: CALL $25C5                 ; channel/pointer bookkeeping
+       JR NC,$1C5E                ;   (fallthrough when it is not the end)
+       LD DE,$1C4F ; PUSH DE     ; loop-back address
+$1C62: CALL $1C77                 ; fetch one opcode -> A
+$1C65: CP $FF ; RET Z             ; $FF ends the script
+$1C68: LD (IX+0),$05
+$1C6C: LD BC,$1C8A
+$1C6F: EX DE,HL
+$1C70: ADD A,A ; ADD A,A          ; index * 4
+$1C72: LD L,A ; LD H,0
+$1C75: ADD HL,BC
+$1C76: JP (HL)                    ; dispatch
+```
+
+`$1C77` is the important part:
+
+```
+$1C77: LD A,(HL) ; AND $C0 ; CP $C0 ; JR Z,$1C82
+$1C7E: LD A,(IX+1)                ; NOT >= $C0: reuse the previous opcode...
+$1C82: LD A,(HL) ; AND $3F        ; ...and take the low 6 bits as the parameter
+$1C85: LD (IX+1),A                ; remember it
+$1C88: INC HL ; RET
+```
+
+So bytes `>= $C0` carry their own opcode in the low 6 bits; bytes `< $C0` are **parameters** for the
+previous opcode. That is why the log at `$1C65` (the value actually dispatched) never exceeds `$3F`.
+
+`$1C8A` is a 4-byte-slot jump area: slots 0..~0x0F are `EX DE,HL; JP handler`
+(`op 0 -> $1DCB`, `op 3 -> $2050`, `op 8 -> $2100`, `op 0x0C -> **$2170**` — the ring writer of §8),
+and the slots for higher opcodes are in-line code that coexists in the same bytes.
+
+### 9.2 What the engine actually runs (2,400 frames, coin + start + A)
+
+`KOF98_SND_EVENTS=1` also logs the dispatched opcode (`E OP <clock> <frame> <op> pc=…`):
+
+| opcode | dispatches | note |
+|---|---|---|
+| `$39` | 1,144 | enters `$1D6C`: `LD A,($FD17)` then compares with `$05`, `$08`, `$0E` |
+| `$3B` | 889 | same family |
+| `$2C` | 12 | |
+| `$2A` | 12 | |
+| `$FF` | 12 | **end of a channel script** |
+| others | few | |
+
+So the interpreter ticks at ~53 opcodes/s and the scripts do run to their end. What it does **not**
+produce is notes: over the same run there are only **52 writes to `$28`**, of which **16 are key-ons**
+(the rest are the mask-0 key-offs), i.e. ~0.4 notes/s.
+
+The note handlers are reached from `$19EF` (the most common caller in the `W28` log), and the branch
+they take is decided by `$FD17` — which is **live**, not stuck:
+
+```
+f600  fd17=0d   f1000 fd17=0e   f1400 fd17=01
+f1600 fd17=02   f2000 fd17=0e   f2200 fd17=01
+```
+
+`$FD17` is written at `$1944` from the return value of `$0AB6`, and `$FD18` (the dispatched value)
+moves through `$21`, `$7F`, `$33`, `$71`, `$3C`, `$11` over the run. So the command path is alive and
+the engine follows it; the songs it is given are just very short on notes.
+
+### 9.3 Where this leaves the investigation
+
+The remaining gap is now **not** "the driver is dead" and **not** "the mixer is wrong" — it is the
+note-producing path behind `$FD17`/`$0AB6`:
+
+1. `$0AB6` computes what `$FD17` becomes. Reading it is the next static step.
+2. `$1D6C` then compares `$FD17` with `$05`/`$08`/`$0E` and branches to `$10B3` for the "short" cases.
+   If `$FD17` never reaches the value that selects a *note* branch, the engine plays only the sparse
+   parts we hear.
+3. The 16 key-ons prove the note path itself works (`$28 = $F1`, mask `$0F`), so this is a gating
+   question, not a decode question.
+
+Everything in this document is reproducible with the three switches named in §5, plus
+`KOF98_AUDIO_SOLO`, `KOF98_FM_REGS`, `KOF98_ADPCM_B_PAN` and `KOF98_Z80_IFF_TRACE`.

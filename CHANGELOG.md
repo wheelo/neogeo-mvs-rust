@@ -5,6 +5,23 @@ Dates are the day the change landed in this tree. This project ships **no game d
 ## [Unreleased]
 
 ### Added
+- `KOF98_SND_EVENTS` also logs the **dispatched opcode** (`E OP <clock> <frame> <op>`) at `$1C65`, and
+  the `[snd]` state line prints `$FD17` — the command value the note handlers branch on.
+
+### Findings (2,400 frames, coin + start + A)
+- **The M1 music engine is alive.** The interpreter at `$1C4F` ticks at ~53 opcodes/s (2,106
+  dispatches) and 12 channel scripts reach their `$FF` terminator. `$1C8A` is a 4-byte slot jump area
+  (op 3 → `$2050`, op 8 → `$2100`, op 0x0C → `$2170` — the ring writer that never runs, §8); bytes
+  `>= $C0` carry an opcode, bytes `< $C0` are parameters for the previous one (`$1C77`).
+- **It yields almost no notes:** 52 writes to `$28`, only **16 key-ons** (~0.4/s). The note path works
+  (`$28 = $F1`, mask `$0F`), so it is a gate, not a decode.
+- **The gate is `$FD17`:** the frequent opcodes (`$39` 1,144×, `$3B` 889×) enter `$1D6C`, which does
+  `LD A,($FD17)` then `CP $05`/`CP $08`/`CP $0E` and `JP $10B3` for the short cases. `$FD17` is live
+  (`0d`, `0e`, `01`, `02`), written at `$1944` from `$0AB6`'s return; `$FD18` moves through
+  `$21`/`$7F`/`$33`/`$71`/`$3C`/`$11`.
+- Remaining work: `$0AB6` → `$FD17` → note-branch selection. `docs/AUDIO-EVENTS.md` §9.
+
+### Added
 - **Song-chain probes.** The `audio` summary now prints `M1 song chain: streamer@$2170 … entry@$1CBB …
   tick@$012B … dispatch@$0175` and `M1 ADPCM-B chain: seg_hdr@$070C pan@$071B level@$072B eos@$0799
   start_seg@$0745`, so the point where the music chain stalls is one line of output.
