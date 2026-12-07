@@ -38,6 +38,8 @@ pub struct Sound {
     /// of that line, not on every command write or enable write.
     nmi_pending: bool,
     nmi_line: bool,
+    /// `KOF98_SND_DI_AFTER=<frame>`: diagnostic, see `run`.
+    di_after: Option<u64>,
     /// The last opcode the interpreter could not run, for the board's diagnostics.
     pub last_error: Option<Z80Error>,
     /// The sound chip, as much of it as the driver's start-up needs.
@@ -51,6 +53,15 @@ pub struct Sound {
     /// How many program fetches the Z80 has made: a flat zero across a long run means the driver is
     /// never stepped, which is a wiring fault rather than a driver problem.
     pub reads: usize,
+    /// How many `KOF98_SND_EVENTS` lines have been emitted (capped).
+    event_count: u32,
+    /// The executing Z80's cycle counter. `port_out` runs while the CPU is moved out of `self.z80`
+    /// (see `run`), so the clock has to be carried alongside.
+    step_clock: u64,
+    /// The PC of the instruction being executed (same reason as `step_clock`).
+    step_pc: u16,
+    /// SP of the instruction being executed; its top word is the caller of the helper at `$26AE`.
+    step_sp: u16,
     /// Which program addresses the Z80 has executed: intersected with the reply stores it says whether
     /// the driver ever reaches the point where it answers the 68000.
     pub visited: Vec<bool>,
@@ -85,10 +96,17 @@ impl Sound {
             nmi_pending: false,
             nmi_line: false,
             last_error: None,
+            di_after: std::env::var("KOF98_SND_DI_AFTER")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok()),
             ym: Ym2610::default(),
             port_in_counts: [0; 256],
             port_out_counts: [0; 256],
             reads: 0,
+            event_count: 0,
+            step_clock: 0,
+            step_pc: 0,
+            step_sp: 0,
             visited: vec![false; 0x10000],
             fd25_writes: 0,
             fa1d_writes: 0,
@@ -104,12 +122,26 @@ impl Sound {
     /// Give the board the BIOS's sound program (run at power-on in place of the cartridge's M1).
     pub fn set_bios_sound(&mut self, sm1: Vec<u8>) {
         self.sm1 = sm1;
-        // MAME's `init_audio()` gives `m_bank_audio_main` two entries — 0 = the BIOS `sm1`, 1 = the
-        // cartridge's `M1` — and selects **entry 1**: with a cartridge inserted the Z80 runs the cart's
-        // own driver, not the BIOS program. Starting on `sm1` made the 68k's commands (1/3/7) land in a
-        // driver that does not understand them (it only ever reached its stop handler), so nothing was
-        // ever programmed and the mix stayed silent.
-        self.use_bios_sound = self.m1.is_empty() && !self.sm1.is_empty();
+        // Power-on state, as on the board: the system latch's fix/Z80 ROM bit starts at 0, which
+        // selects the **BIOS** `sm1`. The cartridge's M1 takes over when the BIOS writes the latch
+        // (`$3A0011` bit 4 = 1); `set_use_bios_sound` then restarts the Z80 so the cart driver runs
+        // from its reset vector (`neogeorecomp/src/audio.c`, `audio_select_bios_rom`).
+        self.use_bios_sound = !self.sm1.is_empty();
+    }
+
+    /// The system latch's fix/Z80 ROM select (`$3A0000` bit 4, 1 = cartridge). On the board this only
+    /// swaps the ROM bank at `$0000-$7FFF`: the Z80 keeps running, with its PC and RAM from the other
+    /// driver (MAME `set_use_cart_audio` -> `m_bank_audio_main->set_entry`, no CPU reset).
+    pub fn set_use_bios_sound(&mut self, bios: bool) {
+        if bios != self.use_bios_sound {
+            self.use_bios_sound = bios;
+            if std::env::var("KOF98_SND_TRACE").is_ok() {
+                eprintln!(
+                    "  [snd] Z80 ROM bank -> {}",
+                    if bios { "BIOS sm1" } else { "cartridge M1" }
+                );
+            }
+        }
     }
 
     /// Every `OUT ($0C),A` in the program with whether the driver executed it. The reply to the 68000
@@ -267,8 +299,24 @@ impl Sound {
                 );
             }
             let mut cpu = std::mem::replace(&mut self.z80, Z80::new());
+            let irq_before = cpu.irq_taken;
+            // Diagnostic experiment (`docs/AUDIO-EVENTS.md`): MAME stops taking the timer IRQ at
+            // frame ~149 and never writes `$27` again. `KOF98_SND_DI_AFTER=<frame>` drops IFF1 after
+            // that frame to test whether the extra IRQs are what keys the extra samples.
+            if let Some(after) = self.di_after {
+                if cpu.cycles / (crate::bus::FRAME_CYCLES / Z80_CLOCK_DIVISOR) >= after {
+                    cpu.iff1 = false;
+                }
+            }
+            self.step_clock = cpu.cycles;
+            self.step_pc = cpu.pc;
+            self.step_sp = cpu.sp;
             let outcome = cpu.step(self);
             self.z80 = cpu;
+            if self.z80.irq_taken != irq_before {
+                let (pc, cyc) = (self.z80.pc, self.z80.cycles);
+                self.event("IRQ", cyc, pc);
+            }
             if let Err(e) = outcome {
                 if self.last_error.is_none() {
                     self.last_error = Some(e.clone());
@@ -278,6 +326,50 @@ impl Sound {
             }
         }
         self.z80.cycles
+    }
+}
+
+impl Sound {
+    /// `KOF98_SND_EVENTS=1`: one line per event that decides the music, in order, so this board's log
+    /// can be diffed against MAME's for the same input (`docs/AUDIO-EVENTS.md`).
+    ///
+    /// ```text
+    /// E IRQ  <z80 cycles> <new pc>
+    /// E W27  <z80 cycles> <value>
+    /// E W28  <z80 cycles> <value>      (FM key on/off)
+    /// E W100 <z80 cycles> <value>      (ADPCM-A key on/off)
+    /// E R04  <z80 cycles> <status>
+    /// ```
+    fn event(&mut self, kind: &str, clock: u64, value: u16) {
+        const CAP: u32 = 20_000;
+        if std::env::var_os("KOF98_SND_EVENTS").is_none() {
+            return;
+        }
+        let n = self.event_count;
+        self.event_count = n + 1;
+        if n >= CAP {
+            return;
+        }
+        // Video frame the event lands in, so the log lines up with MAME's `frame` counter.
+        let frame = clock / (crate::bus::FRAME_CYCLES / Z80_CLOCK_DIVISOR);
+        // For a register write through the helper at `$26AE`, `PUSH AF` is on top, so the caller's
+        // return address is the next word.
+        let caller = {
+            let a = self.step_sp.wrapping_add(2) as usize;
+            let lo = self.ram[a & 0x7FF] as u16;
+            let hi = self.ram[(a + 1) & 0x7FF] as u16;
+            lo | (hi << 8)
+        };
+        let from = {
+            let a = self.step_sp.wrapping_add(4) as usize;
+            let lo = self.ram[a & 0x7FF] as u16;
+            let hi = self.ram[(a + 1) & 0x7FF] as u16;
+            lo | (hi << 8)
+        };
+        eprintln!(
+            "E {kind} {clock} {frame} {value:#04x} pc={:#06x} caller={caller:#06x} from={from:#06x}",
+            self.step_pc
+        );
     }
 }
 
@@ -348,6 +440,8 @@ impl Z80Bus for Sound {
             }
             0x04..=0x07 => {
                 let status = self.ym.status(low, self.z80.cycles);
+                let cyc = self.step_clock;
+                self.event("R04", cyc, status as u16);
                 // The YM2610 raises its IRQ on a timer expiry and the drivers run their main loop off
                 // it (IM 1). Without this the driver waits in a `JR NC,self` loop for ever.
                 if status & 0x80 != 0 {
@@ -370,7 +464,21 @@ impl Z80Bus for Sound {
         self.port_out_counts[low as usize] += 1;
         match low {
             0x00 => self.command = 0,
-            0x04..=0x07 => self.ym.write(low, value),
+            0x04..=0x07 => {
+                let bank = ((low >> 1) & 1) as usize;
+                let reg = self.ym.latched_addr(bank);
+                let cyc = self.step_clock;
+                // Only the odd (data) ports write a register; the even ones latch the address.
+                if low & 1 == 1 {
+                    match (bank, reg) {
+                        (0, 0x27) => self.event("W27", cyc, value as u16),
+                        (0, 0x28) => self.event("W28", cyc, value as u16),
+                        (1, 0x00) => self.event("W100", cyc, value as u16),
+                        _ => {}
+                    }
+                }
+                self.ym.write(low, value)
+            }
             0x08 => {
                 self.nmi_enabled = (port as u8) & 0x10 == 0;
                 self.update_nmi();

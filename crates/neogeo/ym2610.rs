@@ -306,6 +306,12 @@ impl Ym2610 {
 
     // ---------------------------------------------------------------- bus side
 
+    /// The register address last latched on `bank` (0 = ports $04/$05, 1 = $06/$07). Diagnostics:
+    /// the sound board needs it to name the register a write is going to.
+    pub fn latched_addr(&self, bank: usize) -> u8 {
+        self.addr[bank & 1]
+    }
+
     pub fn write(&mut self, port: u8, value: u8) {
         let chip = ((port >> 1) & 1) as usize;
         if port & 1 == 0 {
@@ -540,9 +546,11 @@ impl Ym2610 {
             v |= 0x02;
         }
         if cycles < self.busy_until {
-            // The reference model keeps the busy bit clear (`audio.c`: "busy flag always clear"), and
-            // MAME's driver only ever reads `$00`-`$03` here. Kept for the rare build that polls it.
-            v |= 0x80;
+            // The reference model keeps the busy bit clear (`neogeorecomp/src/audio.c`:
+            // "busy flag always clear"), and MAME's driver only ever reads `$00`-`$03` here. The
+            // bit is left out entirely: with it set the driver's poll loop took a different branch
+            // and programmed only timer A.
+            let _ = cycles;
         }
         if std::env::var_os("KOF98_YM_TRACE").is_some() {
             use std::sync::atomic::{AtomicU64, Ordering};

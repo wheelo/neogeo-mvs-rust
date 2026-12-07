@@ -298,9 +298,19 @@ impl Mvs {
     fn system_latch(&mut self, addr: u32, _value: u16) {
         let bit = (addr >> 4) & 1 == 1;
         let sel = (addr >> 1) & 7;
+        if std::env::var_os("KOF98_LATCH_TRACE").is_some() {
+            eprintln!(
+                "[latch] f{} addr=${addr:06x} sel={sel} bit={bit}",
+                self.cycles / crate::bus::FRAME_CYCLES
+            );
+        }
         match sel {
             1 => self.bios_vectors = !bit,
-            5 => self.fix_from_bios = !bit,
+            5 => {
+                // One latch bit selects both the board SFIX and the board sound ROM; 0 = BIOS.
+                self.fix_from_bios = !bit;
+                self.sound.set_use_bios_sound(!bit);
+            }
             6 => self.backup_locked = !bit,
             7 => self.palette_bank = if bit { 1 } else { 0 },
             _ => {}

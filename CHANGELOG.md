@@ -5,6 +5,26 @@ Dates are the day the change landed in this tree. This project ships **no game d
 ## [Unreleased]
 
 ### Fixed
+- **The SM1→M1 handover was never modelled.** MAME resets with `m_use_cart_audio = 0`, so the Z80 starts
+  on the BIOS `sm1`; the system latch bit 5 (`$3A0011`) only **swaps the ROM bank** at `$0000-$7FFF`
+  under the running Z80, with no CPU reset. The board ran the cartridge M1 from power-on, so its `$27`
+  stream began at the M1's constants (`$30`, `$35`) and never showed the `$3f` only SM1 writes. It now
+  starts `$30 → $3f → $2f/$1f`, the same values and order as MAME.
+
+### Added
+- **`KOF98_SND_EVENTS=1`**: ordered `IRQ`/`W27`/`W28`/`W100`/`R04` log with the Z80 clock, video frame,
+  value and both stack return addresses; `KOF98_LATCH_TRACE=1` for every `$3A0000` write;
+  `KOF98_SND_DI_AFTER=<frame>` as the experiment that attributes the extra sample keys to the extra
+  interrupts. `docs/AUDIO-EVENTS.md` is the write-up.
+
+### Known gaps (measured)
+- Same 20 s, same input: this board takes **4,230** timer IRQs and writes `$27` **4,238** times; MAME
+  takes **171** and writes **173**, all before frame 149, then drives the music from the 68000's NMI
+  commands. Each of our interrupts runs `$194C`, sees the timer-A flag and calls `$12EF`
+  (`$27 = $35`, restart timer A) — self-sustaining. `KOF98_SND_DI_AFTER=200` reproduces MAME's keys
+  (FM key-ons 16 → 0, ADPCM-A writes 11,114 → 127).
+
+### Fixed
 - **FM pitch was 36x too high — the "radar" sound.** ymfm's operator phase is `m_phase >> 10` with the
   waveform indexed by `phase & 0x3FF`, so one cycle is 2^20 phase units and a note is
   `fnum * 2^(block-1) * multiple / 2^20` cycles per sample (clock and sample rate cancel). The model
