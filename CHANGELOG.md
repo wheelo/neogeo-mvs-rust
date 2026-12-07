@@ -4,6 +4,25 @@ Dates are the day the change landed in this tree. This project ships **no game d
 
 ## [Unreleased]
 
+### Fixed
+- **`ED A3` is `OUTI`, not `CPD` — this is why the "radar" tone had no instrument.** `INI/OUTI/IND/OUTD`
+  did not exist and `LDD`/`CPD` sat on the wrong opcodes (`ED A2`=`LDD`, `ED A3`=`CPD`, `ED A8`=`LDI`,
+  `ED B2/B3`=`LDDR/CPDR`). KOF '98's M1 uploads an FM instrument with `OUTI` (`$14ED`), so every
+  operator kept `AR/DR/SR/RR/MULT = 0` and the chip produced a bare sine — the sustained ~198 Hz drone.
+  Added `block_io` (with `INIR`/`OTIR`/`INDR`/`OTDR`) and put `LDD/CPD/LDDR/CPDR` on `ED A8/A9/B8/B9`.
+  Measured: `$04`/`$05` went from 156,013/36,539 (4.3:1, 119,474 orphan latches) to 43,414/43,365
+  (1:1, 49); the FM census gained the full operator set; a key-on shows a real instrument
+  (`ar=[26,24,20,20] dr=[8,3,7,16]`); the FM solo went from 4 long bursts at 198 Hz to 16 short bursts
+  at 202/66/70/604/806 Hz. Pinned by `ed_opcodes_decode_as_ini_outi_ind_outd_not_ldd_cpd`.
+
+### Added
+- `KOF98_YM_PORTS[=_FROM]` (YM port writes with pc and frame), plus port counts and an orphan-latch
+  counter under `KOF98_FM_REGS`.
+
+### Known gap
+- The FM envelope is linear where ymfm is exponential, so notes are shorter and quieter than on the
+  chip. `docs/AUDIO-EVENTS.md` §14.
+
 ### Added
 - `KOF98_CMD_TRACE` now prints the 68k **caller** (return address read off the emulated stack); `Bus`
   gained a no-op `set_cpu_sp` so the board can report the 68000's SP for that probe.

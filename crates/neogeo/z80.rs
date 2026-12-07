@@ -1098,35 +1098,67 @@ impl Z80 {
                 16
             } // CPI
             0xA2 => {
+                self.block_io(bus, 1, true);
+                16
+            } // INI
+            0xA3 => {
+                self.block_io(bus, 1, false);
+                16
+            } // OUTI
+            0xA8 => {
                 self.block_move(bus, -1, false);
                 16
             } // LDD
-            0xA3 => {
+            0xA9 => {
                 self.block_move(bus, -1, true);
                 16
             } // CPD
-            0xA8 => {
-                self.block_move(bus, 1, false);
-                16
-            } // LDI (mirror)
-            0xA9 => {
-                self.block_move(bus, 1, true);
-                16
-            }
             0xAA => {
-                self.block_move(bus, -1, false);
+                self.block_io(bus, -1, true);
                 16
-            }
+            } // IND
             0xAB => {
-                self.block_move(bus, -1, true);
+                self.block_io(bus, -1, false);
                 16
-            }
-            0xB0 | 0xB1 | 0xB2 | 0xB3 => {
-                // LDIR/CPIR/LDDR/CPDR
-                let dir = if op == 0xB2 || op == 0xB3 { -1i32 } else { 1 };
-                let cmp = op == 0xB1 || op == 0xB3;
-                self.block_move(bus, dir, cmp);
+            } // OUTD
+            0xB0 | 0xB1 => {
+                // LDIR / CPIR
+                let cmp = op == 0xB1;
+                self.block_move(bus, 1, cmp);
                 if self.bc() != 0 && !(cmp && self.flag(FZ)) {
+                    self.pc = self.pc.wrapping_sub(2);
+                    21
+                } else {
+                    16
+                }
+            }
+            0xB2 | 0xB3 => {
+                // INIR / OTIR
+                let input = op == 0xB2;
+                self.block_io(bus, 1, input);
+                if self.b != 0 {
+                    self.pc = self.pc.wrapping_sub(2);
+                    21
+                } else {
+                    16
+                }
+            }
+            0xB8 | 0xB9 => {
+                // LDDR / CPDR
+                let cmp = op == 0xB9;
+                self.block_move(bus, -1, cmp);
+                if self.bc() != 0 && !(cmp && self.flag(FZ)) {
+                    self.pc = self.pc.wrapping_sub(2);
+                    21
+                } else {
+                    16
+                }
+            }
+            0xBA | 0xBB => {
+                // INDR / OTDR
+                let input = op == 0xBA;
+                self.block_io(bus, -1, input);
+                if self.b != 0 {
                     self.pc = self.pc.wrapping_sub(2);
                     21
                 } else {
@@ -1142,6 +1174,30 @@ impl Z80 {
         };
         self.cycles = before + cycles as u64;
         Ok(cycles)
+    }
+
+    /// `INI`/`OUTI`/`IND`/`OUTD` and their repeating forms (`ED A2/A3/AA/AB`, `B2/B3/BA/BB`).
+    ///
+    /// These are **not** the same instruction as `CPD`/`LDD`: the Neo Geo sound driver uploads an
+    /// instrument with `OUTI` (`$14ED` in KOF '98's M1), so decoding `ED A3` as `CPD` meant the FM
+    /// operator registers were never written at all — only their addresses (`OUT (C),A` in the same
+    /// loop), which left every operator with AR/DR/SR/RR/MULT = 0: a bare sine instead of an instrument.
+    /// Flags: N is the written byte's bit 7, Z is "B became 0"; the rest are left alone.
+    fn block_io(&mut self, bus: &mut impl Z80Bus, dir: i32, input: bool) {
+        let port = self.bc();
+        let addr = self.hl();
+        let value;
+        if input {
+            value = bus.port_in(port);
+            bus.write(addr, value);
+        } else {
+            value = bus.read(addr);
+            bus.port_out(port, value);
+        }
+        self.set_hl(addr.wrapping_add(dir as u16));
+        self.b = self.b.wrapping_sub(1);
+        self.set_flag(FN, value & 0x80 != 0);
+        self.set_flag(FZ, self.b == 0);
     }
 
     fn block_move(&mut self, bus: &mut impl Z80Bus, dir: i32, compare: bool) {
@@ -1729,6 +1785,68 @@ mod tests {
         let cycles = z80.step(&mut ram).expect("DD FF is RST 38h, not an error");
         assert_eq!(z80.pc, 0x0038, "the vector of RST 38h");
         assert!(cycles >= 11, "a RST takes 11 clocks, got {cycles}");
+    }
+
+    #[test]
+    fn ed_opcodes_decode_as_ini_outi_ind_outd_not_ldd_cpd() {
+        // `ED A3` is OUTI, not CPD. KOF '98's M1 uploads an FM instrument with it (`$14ED`), so
+        // decoding it as a block *compare* left every operator register unprogrammed and the chip
+        // produced a bare sine instead of an instrument.
+        let mut z80 = Z80::new();
+        let mut ram = Ram::new();
+        // LD BC,$1205 ; LD HL,$4000 ; OUTI  -> port $05 gets mem[$4000]; HL++; B = $11
+        ram.mem[0x4000] = 0x5A;
+        run(
+            &mut z80,
+            &mut ram,
+            &[0x01, 0x05, 0x12, 0x21, 0x00, 0x40, 0xED, 0xA3],
+            4,
+        );
+        assert_eq!(ram.ports[0x05], 0x5A, "OUTI writes (HL) to port BC");
+        assert_eq!(ram.last_out.map(|o| o.0), Some(0x1205), "the port is BC");
+        assert_eq!(z80.hl(), 0x4001, "OUTI increments HL");
+        assert_eq!(z80.b, 0x11, "OUTI decrements B");
+
+        // `ED A2` (INI) goes the other way: port -> (HL).
+        let mut z80 = Z80::new();
+        let mut ram = Ram::new();
+        ram.ports[0x07] = 0x33;
+        run(
+            &mut z80,
+            &mut ram,
+            &[0x01, 0x07, 0x12, 0x21, 0x00, 0x40, 0xED, 0xA2],
+            4,
+        );
+        assert_eq!(ram.mem[0x4000], 0x33, "INI reads the port into (HL)");
+
+        // `ED A8` is LDD (HL--), `ED A9` is CPD; both used to live on $A2/$A3.
+        let mut z80 = Z80::new();
+        let mut ram = Ram::new();
+        ram.mem[0x4000] = 0x77;
+        run(
+            &mut z80,
+            &mut ram,
+            &[0x21, 0x00, 0x40, 0x11, 0x00, 0x50, 0x01, 0x02, 0x00, 0xED, 0xA8],
+            4,
+        );
+        assert_eq!(ram.mem[0x5000], 0x77, "LDD copies (HL) to (DE)");
+        assert_eq!(z80.hl(), 0x3FFF, "LDD decrements HL");
+
+        // OTIR (`ED B3`) repeats until B reaches 0.
+        let mut z80 = Z80::new();
+        let mut ram = Ram::new();
+        ram.mem[0x4000] = 0x11;
+        ram.mem[0x4001] = 0x22;
+        ram.mem[0x4002] = 0x33;
+        run(
+            &mut z80,
+            &mut ram,
+            &[0x01, 0x05, 0x03, 0x21, 0x00, 0x40, 0xED, 0xB3],
+            4 + 3,
+        );
+        assert_eq!(z80.b, 0, "OTIR runs B times");
+        assert_eq!(ram.ports[0x05], 0x33, "the last byte written is the last one read");
+        assert_eq!(z80.hl(), 0x4003, "HL advanced by B");
     }
 
     #[test]

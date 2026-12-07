@@ -1570,6 +1570,30 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
         // `KOF98_FM_REGS=1`: which FM registers the driver actually wrote. An operator whose AR/DR/SR/RR
         // are 0 while its TL is set means the envelope writes never reached that operator.
         if std::env::var_os("KOF98_FM_REGS").is_some() {
+            {
+                let mut s = String::from("latched addresses (port $04):");
+                for reg in 0..256usize {
+                    let n = mvs.sound.addr_latch_hist[reg];
+                    if n > 0 {
+                        s.push_str(&format!(" {reg:02x}x{n}"));
+                    }
+                }
+                println!("{s}");
+                println!(
+                    "port reads: $04={} $06={} $00={}",
+                    mvs.sound.port_in_counts[4],
+                    mvs.sound.port_in_counts[6],
+                    mvs.sound.port_in_counts[0]
+                );
+                println!(
+                    "port counts: $04={} $05={} $06={} $07={}",
+                    mvs.sound.port_out_counts[4],
+                    mvs.sound.port_out_counts[5],
+                    mvs.sound.port_out_counts[6],
+                    mvs.sound.port_out_counts[7]
+                );
+                println!("orphan latches (two $04 in a row): {}", mvs.sound.orphan_latch);
+            }
             for bank in 0..2 {
                 let mut s = format!("fm bank{bank}:");
                 for reg in 0x30usize..0xC0 {

@@ -57,6 +57,15 @@ pub struct Sound {
     /// Histogram of the note value (D) at the M1's note dispatcher `$0368`. If this is nearly all
     /// zero, the song is asking for silence, not for notes.
     pub note_value_hist: [u32; 256],
+    /// Histogram of every register *address* the driver latches (port `$04`), so "which registers does it
+    /// ever touch" is answered without the value side. A missing `$30-$8F` here means the instrument's
+    /// envelope/multiple registers are never programmed at all.
+    pub addr_latch_hist: [u32; 256],
+    /// How many `$04` latches were followed by another `$04` before any `$05` data write: the pair was
+    /// broken, which belongs to a real 1:1 relationship on hardware.
+    pub orphan_latch: u64,
+    /// Port of the previous YM write (`4..=7`, or 0 for none).
+    last_ym_port: u8,
     /// The last opcode the interpreter could not run, for the board's diagnostics.
     pub last_error: Option<Z80Error>,
     /// The sound chip, as much of it as the driver's start-up needs.
@@ -126,6 +135,9 @@ impl Sound {
             stop_all: 0,
             op_logged: 0,
             note_value_hist: [0; 256],
+            addr_latch_hist: [0; 256],
+            orphan_latch: 0,
+            last_ym_port: 0,
             ym: Ym2610::default(),
             port_in_counts: [0; 256],
             port_out_counts: [0; 256],
@@ -538,6 +550,35 @@ impl Z80Bus for Sound {
     fn port_out(&mut self, port: u16, value: u8) {
         let low = (port as u8) & 0x0F;
         self.port_out_counts[low as usize] += 1;
+        // Port `$04` latches the YM register address. Recording the addresses (not the values) answers
+        // "does the driver ever touch the FM operator registers" directly.
+        if low == 0x04 {
+            if self.last_ym_port == 4 {
+                self.orphan_latch += 1;
+            }
+            self.addr_latch_hist[value as usize] += 1;
+        }
+        if (4..=7).contains(&low) {
+            self.last_ym_port = low;
+            if std::env::var_os("KOF98_YM_PORTS").is_some() {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static N: AtomicU64 = AtomicU64::new(0);
+                let frame = self.step_clock / (crate::bus::FRAME_CYCLES / Z80_CLOCK_DIVISOR);
+                let from = std::env::var("KOF98_YM_PORTS_FROM")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                if frame >= from {
+                    let n = N.fetch_add(1, Ordering::Relaxed);
+                    if n < 120 {
+                        eprintln!(
+                            "  [port] f{frame} ${low:02x} = {value:#04x} pc=${:04x}",
+                            self.step_pc
+                        );
+                    }
+                }
+            }
+        }
         match low {
             0x00 => self.command = 0,
             0x04..=0x07 => {

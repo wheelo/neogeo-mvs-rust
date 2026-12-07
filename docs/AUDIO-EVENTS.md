@@ -638,3 +638,79 @@ and the *reason* there is no background music is a **game-state** question, not 
 the cartridge never requests a song. The next thing to check is therefore on the 68k side — what writes the
 queue's write index (`$10D938`) and under which condition a song id is chosen; `KOF98_CMD_TRACE` already
 prints every byte with its frame, and `KOF98_WATCH_CHANGE=10d938` can watch the queue's producer.
+
+## 14. The "radar" sound: `ED A3` was decoded as `CPD`, so instruments were never programmed
+
+This is the fault behind "only a little bit of radar-like sound", and it is a plain interpreter bug.
+
+### 14.1 The symptom, measured
+
+Soloing FM and measuring the burst structure and pitch showed a **sustained tone at a fixed 198 Hz**
+(4 bursts of 0.5-2.3 s over 40 s), i.e. a drone rather than notes. And a register-write census showed
+the driver wrote **no `$30-$8F` registers at all** — no MULT/DT, no AR/DR/SR/RR. With those at 0 the
+chip can only produce a bare sine.
+
+### 14.2 The trail: 119,474 orphan latches
+
+The YM register pairs are always "latch address (`$04`), then write data (`$05`)". Counting them
+showed a 4.3:1 imbalance:
+
+| | before |
+|---|---|
+| `$04` address latches | 156,013 |
+| `$05` data writes | 36,539 |
+| latches followed by another latch | **119,474** |
+
+`KOF98_YM_PORTS=1 KOF98_YM_PORTS_FROM=1400` printed the culprit: a loop at M1 `$14E9` latching
+`$0D, $11, $15, $19, $1D, $21, …` in steps of 4 with **no data writes between them**:
+
+```
+$14E0: ADD A,$30          ; the operator's register base
+$14E8: DI
+$14E9: OUT (C),A          ; latch the address
+$14ED: ED A3              ; OUTI  -> send (HL) to the port
+$14F4: ADD A,$04          ; next operator
+$14F7: DJNZ $14E7
+```
+
+So the driver was uploading an instrument block with **`OUTI`**, and the latch was the only half that
+took effect.
+
+### 14.3 The bug
+
+`ED A3` is `OUTI`. The interpreter's `ED` table had:
+
+| opcode | real | ours (before) |
+|---|---|---|
+| `ED A0` | LDI | LDI ✓ |
+| `ED A1` | CPI | CPI ✓ |
+| `ED A2` | **INI** | LDD ✗ |
+| `ED A3` | **OUTI** | CPD ✗ |
+| `ED A8` | LDD | LDI ✗ |
+| `ED A9` | CPD | CPI ✗ |
+| `ED AA` | **IND** | LDD ✗ |
+| `ED AB` | **OUTD** | CPD ✗ |
+| `ED B0/B1` | LDIR/CPIR | (with the block above) |
+| `ED B2/B3` | **INIR/OTIR** | decoded as LDDR/CPDR ✗ |
+| `ED B8/B9` | LDDR/CPDR | — |
+| `ED BA/BB` | **INDR/OTDR** | — |
+
+`INI/OUTI/IND/OUTD` and their repeating forms simply did not exist, and `LDD`/`CPD` lived on the wrong
+opcodes. So every `OUTI` ran as a block *compare*: no I/O write, no data, and the FM operators kept
+AR/DR/SR/RR/MULT = 0.
+
+### 14.4 After the fix
+
+| | before | after |
+|---|---|---|
+| `$04` / `$05` | 156,013 / 36,539 | **43,414 / 43,365 (1:1)** |
+| orphan latches | 119,474 | **49** |
+| FM register writes | `$41-$4D`, `$B1/B2/B5/B6` | **`$31/$35/$39/$3D`, `$51…`, `$61…`, `$71…`, `$81…$9D` — the full operator set** |
+| FM key-on operators | `ar=[0,0,0,0] dr=[0,0,0,0] …` | `ar=[26,24,20,20] dr=[8,3,7,16] sr=[1,1,1,1] sl=[3,5,9,5] rr=[11,8,12,10]` |
+| FM solo shape | 4 bursts, 5.2 s, constant 198 Hz | **16 bursts at 202/66/70/604/806 Hz** |
+
+So the FM now carries real instruments with envelopes and varying pitch instead of a fixed drone. It is
+still sparse and quiet, because the envelope model here is linear while ymfm's is exponential (a note
+with `DR=8` decays much faster in this model), which is the next thing to port.
+
+Pinned by `z80::tests::ed_opcodes_decode_as_ini_outi_ind_outd_not_ldd_cpd`.
