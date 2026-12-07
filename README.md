@@ -148,6 +148,10 @@ audio self-test and says why. Drop an extracted `neogeo.zip` (or `sp-s2.sp1`, `s
   `docs/REFERENCE-RAM-MAP.md` records the address map extracted from zengfr/romhack's MAME cheat files;
   it shows the game loops **attract** (`$10A786` in-match stays 0 through 6000 frames even after
   scripted coin+start), so the black stretches are attract and BGM never queues without a match.
+  **(Superseded in v0.2.17:** the ROM-bank-select fix — `docs/AUDIO-EVENTS.md` §19 — stopped every
+  `$8000-$FFFF` window reading offset 0, so the banked song pointer tables now decode; a scripted
+  coin+start reaches a live match and its BGM and the post-round song play. The paragraph above is the
+  historical reasoning; the current Status is the live match with music.)
 
 ## Docker (board only)
 
