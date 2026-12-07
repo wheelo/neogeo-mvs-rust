@@ -284,17 +284,31 @@ Pinned by two tests (`adpcm_{a,b}_start_register_counts_256_byte_units`) that pu
 offset 256 and key on with start register `1`: a `<< 1` decoder reads offset 2 (silence) and fails.
 
 This does **not** by itself make the BGM audible: whether the driver ever *queues* a song is a separate,
-game-side question (below), and a 50 s run still ends with `$FA1D`/`$FA1E` at zero.
+game-side question (below). (That question was answered later: the ROM-bank-select fix in v0.2.17 —
+`docs/AUDIO-EVENTS.md` §19 — is what makes the queued song actually play, so a 50 s run of the real
+cartridge now has audio the whole way through.)
 
 ## What is still open
 
-- The mix is audible but **has not been listened to**; whether a full BGM sequence plays, or only the
-  first segments, needs ears on the app.
-- FM is programmed only 149 times in a run (the `$0E20` init) — the melody voices of KOF '98 do not seem
-  to be driven yet.
-- FM bit-exactness against `ymfm` is unmeasured; the FM here is a functional synth (direct sine + dB
-  envelope), not the chip's log-sine/exp tables.
-- No frame-by-frame audio comparison against MAME.
+Updated after v0.2.17 (the bank-select fix) and a real MAME comparison; the older bullets this replaces
+are kept in git history.
+
+- **The BGM plays** — no longer "unheard". With real ROMs a 101 s / 135 s run has audio in every second
+after the boot lead-in; the six FM channels walk valid banked-ROM song scripts during the match, and the
+post-round song starts. See `docs/AUDIO-EVENTS.md` §19.
+- **FM is driven** — the old "programmed only 149 times (`$0E20`)" is superseded: a run now shows
+  ~8,700 FM register writes and ~770 FM key-ons, because the banked song pointers decode correctly.
+- **MAME audio comparison (envelope level).** With the local MAME 0.289 (`games/mame`, `games/romsets`)
+  and the same input curve (`scripts/mame-audio-compare.lua`), both emulators match on the things that
+  matter for "is the match silent": MAME also plays audio continuously from ~4 s, and both enter the
+  match at ~frame 2040 (`$10A786` = `$18`; not sensitive to button-hold length). The envelopes correlate
+  at **r ≈ 0.43 at zero lag** (`scripts/audio-envelope-compare.py`), i.e. the loud/quiet shape roughly
+  lines up but is not tight; our mix is quieter in the first ~60 s (≈1,000–1,600 vs MAME's ≈2,500–3,000)
+  and louder around 66–87 s.
+- **Still open: FM bit-exactness against `ymfm`.** The difference above is the synth, not the data: our
+  FM is a functional synth (direct sine + dB envelope), not the chip's log-sine/exp tables, and the
+  ADPCM mixing gain is our own. A sample-exact comparison is not possible across two different synths;
+  closing it means porting ymfm's tables (MAME vendors it in `3rdparty/ymfm`).
 
 ## How to reproduce any of this
 

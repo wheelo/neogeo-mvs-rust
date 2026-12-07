@@ -19,6 +19,14 @@ Dates are the day the change landed in this tree. This project ships **no game d
 ### Added
 - Regression test `a_bank_select_executed_by_the_running_driver_takes_effect`: a tiny M1 selects bank 1
   with `IN A,($08)` and reads `$F000`; it fails on the old code and passes on the new.
+- `scripts/mame-audio-compare.lua` (inject the game's input curve into a local MAME and record its mixer)
+  and `scripts/audio-envelope-compare.py` (RMS-envelope comparison). Same harness as `portable-kof98`.
+
+### Findings (MAME 0.289 audio comparison)
+- Both emulators play audio continuously from a few seconds in and enter the match at ~frame 2040
+  (`$10A786` = `$18`), independent of button-hold length; the silent match was ours and is fixed. The
+  envelopes correlate at **r ≈ 0.43 at zero lag** — same shape, our mix quieter early and louder around
+  66-87 s. Remaining gap is the synth (FM not ymfm bit-exact), not the data. `docs/AUDIO-FIXES.md`.
 
 ### Fixed (diagnostics)
 - The `audio` summary printed `act5@$06CD` and `act4@$0AC0` — exactly backwards. `$06CD` is action 4
