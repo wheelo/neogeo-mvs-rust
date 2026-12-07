@@ -944,3 +944,32 @@ the main loop (`$0130/$0120/$0140`) instead of `$1db0`. The four re-selects the 
 
 A regression test (`a_bank_select_executed_by_the_running_driver_takes_effect`) runs a tiny M1 that does
 `LD A,$01 / IN A,($08)` and then reads `$F000`; it fails on the old code and passes on the new one.
+
+## 20. The `$3038` action table, read correctly: ADPCM-B (action 4) is dead code in KOF '98
+
+The command dispatcher at `$0175` maps a command byte to an *action* through the 96-byte table at
+`$3038`, indexed by `cmd - $20`:
+
+```
+$0175: CP $20 / JR NC,$017C / JP $0D6B      ; cmd < $20 -> the SFX path
+$017C: HL = $3038 + (cmd-$20); A = (HL)     ; A = action
+$0189: OR A / RET Z                          ; 0 = nothing
+$018B: DEC A / JP Z,$0D6B                    ; action 1
+$018F: DEC A / JP Z,$01A4                    ; action 2
+$0193: DEC A / JP Z,$01D3                    ; action 3
+$0197: DEC A / JP Z,$06CD                    ; action 4  <- ADPCM-B segment
+$019B: DEC A / JP Z,$0AC0                    ; action 5  <- song loader
+$019F: XOR A / LD ($FD18),A / RET            ; action 6+ = reset
+```
+
+The table's actual contents (indices `$00-$5F`): **only 0, 2 and 5** — 51 entries are action 2 (the
+effects), 7 are action 5 (`$65,$70,$71,$72,$73,$7A,$7F` -> `$0AC0`, the song loader), and 38 are 0.
+There is **no action 1, 3 or 4**. So `$06CD` -> `$0700` (the "start an ADPCM-B streaming segment"
+routine, which writes YM `$10/$11/$12/$14/$15/$1B` and fills `$FA1D`) is **unreachable in KOF '98**:
+the game does not use the driver's ADPCM-B segment path at all. `$FA1D` staying 0 is therefore correct
+behaviour, not a missing feature — the BGM is FM (SSG + six FM channels), drums are ADPCM-A, and the
+single ADPCM-B channel is simply unused here.
+
+This also corrected two diagnostic labels in `cli.rs`: the summary used to print `act5@$06CD` and
+`act4@$0AC0`, which is exactly backwards (`$06CD` is action 4, `$0AC0` is action 5). The earlier notes
+that called `$06CD` "act5 = loader" came from that mislabel; the real loader entry is `$0AC0`.

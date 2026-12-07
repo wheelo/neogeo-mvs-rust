@@ -1477,8 +1477,10 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
             mvs.sound.z80.nmi_taken,
             mvs.sound.z80.iff1
         );
-        // Did the driver reach the ADPCM-B segment start? `$071B` is `LD D,$11` (pan), `$0799` the
-        // EOS consumer that chains the next segment.
+        // Action 4 (`$06CD` -> `$0700`) starts an ADPCM-B streaming segment: `$071B` is `LD D,$11`
+        // (pan), `$0745` fills YM `$12-$15`, `$0799` is the EOS consumer that chains the next segment.
+        // KOF '98's `$3038` action table only contains 0/2/5, so action 4 has **no commands** and this
+        // path is dead code — these flags being `false` is expected, not a missing feature.
         println!(
             "  M1 ADPCM-B chain: seg_hdr@$070C={} pan@$071B={} level@$072B={} eos@$0799={} start_seg@$0745={}",
             mvs.sound.visited[0x070C],
@@ -1495,12 +1497,12 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
             mvs.sound.visited[0x0175],
         );
         println!(
-            "  M1 command path: act2@$01A4={} act5@$06CD={} seg@$06F0={} act3@$01D3={} act4@$0AC0={}",
+            "  M1 command path: act2@$01A4={} act3@$01D3={} act4(adpcm-b)@$06CD={} act5(loader)@$0AC0={} seg@$06F0={}",
             mvs.sound.visited[0x01A4],
-            mvs.sound.visited[0x06CD],
-            mvs.sound.visited[0x06F0],
             mvs.sound.visited[0x01D3],
+            mvs.sound.visited[0x06CD],
             mvs.sound.visited[0x0AC0],
+            mvs.sound.visited[0x06F0],
         );
         println!(
             "  M1 song loader: no_entry {} busy {} start {} stop_all {} | fd0a={:02x} fd0b={:02x} fd12={:02x} fd19={:02x}",
@@ -1592,7 +1594,10 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
                     mvs.sound.port_out_counts[6],
                     mvs.sound.port_out_counts[7]
                 );
-                println!("orphan latches (two $04 in a row): {}", mvs.sound.orphan_latch);
+                println!(
+                    "orphan latches (two $04 in a row): {}",
+                    mvs.sound.orphan_latch
+                );
             }
             for bank in 0..2 {
                 let mut s = format!("fm bank{bank}:");

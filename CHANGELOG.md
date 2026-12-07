@@ -20,6 +20,17 @@ Dates are the day the change landed in this tree. This project ships **no game d
 - Regression test `a_bank_select_executed_by_the_running_driver_takes_effect`: a tiny M1 selects bank 1
   with `IN A,($08)` and reads `$F000`; it fails on the old code and passes on the new.
 
+### Fixed (diagnostics)
+- The `audio` summary printed `act5@$06CD` and `act4@$0AC0` — exactly backwards. `$06CD` is action 4
+  (the ADPCM-B segment start), `$0AC0` is action 5 (the song loader). Labels are now
+  `act4(adpcm-b)@$06CD` / `act5(loader)@$0AC0`.
+
+### Findings (command table)
+- KOF '98's `$3038` action table holds only actions 0/2/5 (no 1/3/4), so action 4 — the ADPCM-B
+  streaming-segment path (`$06CD` → `$0700`, fills `$FA1D`) — is unreachable. `$FA1D` staying 0 is
+  correct; the BGM is FM, drums are ADPCM-A, and the single ADPCM-B channel is unused by this
+  cartridge. `docs/AUDIO-EVENTS.md` §20.
+
 ### Findings (a 101-second run, after the fix)
 - With real ROMs the 101-second run now has audio **throughout** (before: only seconds 7-24). At 2,000
   frames the loader `start` counter goes 1 → 9 and note-on/note-off 34/7897 → 214/177; frame 1500's Z80
