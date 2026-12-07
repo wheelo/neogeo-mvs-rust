@@ -526,3 +526,67 @@ and then **stops** (`$FD0A` ends 0, and one stop-all is recorded), and the note 
 99.75% of its calls in the note-off path (§10). The next step is which call clears `$FD0A` and what
 makes the engine's note values 0 — both now have counters (`stop_all`, `song_*`, `note_*`) and a
 pointer log (`[op] <op> from <addr>`).
+
+## 12. What actually stops the music, and the full command table
+
+### 12.1 The complete `$3038` action table
+
+| command | action | target |
+|---|---|---|
+| `$20..$56` (51 entries) | 2 | `$01A4` (channel-0 housekeeping) |
+| `$65`, `$70`, `$71`, `$72`, `$73`, `$7A`, `$7F` (7) | 5 | **`$0AC0` song loader** |
+| `$C0..$FF` (64 entries) | 3 | `$01D3` |
+| everything else | 0 | ignored (`RET Z`) |
+
+### 12.2 Timeline of "a song is playing" (`$FD0A`), 2,400 frames
+
+`KOF98_SND_EVENTS=1` logs every write to `$FD0A`/`$FD0B`/`$FD12` with its frame and the pc that did it:
+
+```
+[song] f1166 $fd0a = 0xff pc=$0b0a      <- loader starts a song
+[song] f1202 $fd0a = 0x00 pc=$00c2      <- wiped, 36 frames later
+[song] f1455 $fd0a = 0xff pc=$0b0a
+[song] f1455 $fd0a = 0xff pc=$0b0a
+[song] f1503 $fd0a = 0xff pc=$0b0a
+[song] f1512 $fd0a = 0xff pc=$0b0a
+[song] f1642 $fd0a = 0x00 pc=$10d2      <- stop-all, and nothing after
+```
+
+Two different destroyers:
+
+* **`pc=$00C2` is an `LDIR`.** The driver's reset path does `LD BC,$05DD` / `LDIR` — it copies
+  1,501 bytes over its own state area, so `$FD0A..$FD12` are inside the block and get zeroed. That
+  happens at frames 224, 401, 403, 1152, 1154 and 1202, i.e. **right after the coin (1150) and the
+  start (1200)**.
+* **`pc=$10D2`** is `$10B3`'s tail (`XOR A; LD ($FD0A),A; JP $0C6D`), the explicit "stop everything".
+
+### 12.3 Where the resets come from
+
+The 68k side (`KOF98_CMD_TRACE` logs each `$320000` write with the pc that did it):
+
+| sender | commands |
+|---|---|
+| `$C1201A`, `$C112A2`, `$C1241E` | `$01`/`$03` — **BIOS** boot |
+| **`$00087C`** | **`$01`** — cartridge, on the coin and on the start press |
+| `$007A6C` | `$03`, `$07`, `$09`, `$20`, `$21`, `$22`, `$28`, `$7F`, … |
+
+`$00087C` disassembles (word-swapped) to `13 FC 00 01 00 32 00 00` = `MOVE.B #$01,$00320000`, i.e.
+**the cartridge resets the sound driver when a coin is inserted and when START is pressed**. That is
+what kills the song that was just started at frame 1166.
+
+### 12.4 After the match starts, the 68k sends a stream the driver ignores
+
+From frame ~2200 (a live match, `$10A786 = 1a`) the 68k keeps writing `$320000` every ~30 frames,
+but with **`$1A`, `$1E`, `$1D` and `$AE`**:
+
+* `$1A`/`$1E`/`$1D` are `< $20`, so they go to the `$0D6B` opcode table;
+* **`$AE` is indexed as `$3038[$AE-$20] = $3038[$8E] = 0`, so the driver drops it.**
+
+So the game is *talking* to the sound board throughout the match, but the song loader (`$65/$70..$73/
+$7A/$7F`) is never asked again. The open question is therefore narrow and specific: **what does that
+`$1A $1E $1D $AE` group mean, and should `$AE` reach the loader** (it looks like a pointer payload —
+`$1E1A`, `$AE1D` as two words — rather than four independent commands).
+
+Instruments for that: `KOF98_CMD_TRACE` (68k command + pc + frame), `KOF98_SND_EVENTS`
+(`[song]`, `[op]`, `[chw]`, `E OP/IRQ/W27/W28/W100`), and the loader/note counters in the `audio`
+summary.

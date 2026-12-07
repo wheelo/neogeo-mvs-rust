@@ -479,6 +479,14 @@ impl Z80Bus for Sound {
                 self.event("CHW", clock, value as u16);
                 eprintln!("  [chw] ${addr:04x} = {value:#04x} pc=${pc:04x}");
             }
+            // `KOF98_SND_EVENTS`: who turns the "a song is playing" flag on and off?
+            if (addr == 0xFD0A || addr == 0xFD0B || addr == 0xFD12)
+                && std::env::var_os("KOF98_SND_EVENTS").is_some()
+            {
+                let pc = self.step_pc;
+                let frame = self.step_clock / (crate::bus::FRAME_CYCLES / Z80_CLOCK_DIVISOR);
+                eprintln!("  [song] f{frame} ${addr:04x} = {value:#04x} pc=${pc:04x}");
+            }
             if addr == 0xFD25 {
                 self.fd25_writes += 1;
             }

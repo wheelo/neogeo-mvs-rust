@@ -760,6 +760,13 @@ impl Bus for Mvs {
                 // A command byte to the sound driver: latch it and raise its NMI.
                 if addr & 1 == 0 {
                     self.sound_commands += 1;
+                    if std::env::var_os("KOF98_CMD_TRACE").is_some() && self.sound_commands <= 400 {
+                        eprintln!(
+                            "  [cmd68] ${value:02x} from pc ${:06x} f{}",
+                            self.cpu_pc,
+                            self.cycles / crate::bus::FRAME_CYCLES
+                        );
+                    }
                     self.sound.command(value as u8);
                 }
             }
