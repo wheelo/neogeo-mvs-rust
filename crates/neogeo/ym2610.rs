@@ -81,13 +81,6 @@ struct AdpcmB {
 }
 
 /// One SSG tone channel.
-#[derive(Clone, Copy, Default)]
-struct SsgTone {
-    period: u16,
-    counter: u32,
-    level: bool,
-}
-
 /// One FM operator.
 #[derive(Clone, Copy)]
 struct Op {
@@ -241,14 +234,14 @@ pub struct Ym2610 {
     adpcm_b: AdpcmB,
     /// ADPCM-B registers, indexed internally ($00-$0F): chip addresses $10-$1B map here.
     adpcm_b_regs: [u8; 0x10],
-    ssg: [SsgTone; 3],
-    ssg_volume: [u8; 3],
-    ssg_noise: bool,
-    ssg_noise_period: u16,
-    /// SSG mixer ($07): bits 0-2 = tone enable (active low), bits 3-5 = noise enable. ymfm gates a
-    /// channel with `(noise_enable | noise_state) & (tone_enable | tone_state)`, and the amplitude
-    /// comes from a 32-entry table (attenuation), not a linear `volume * scale`.
-    ssg_mixer: u8,
+    ssg_tone_count: [u32; 3],
+    ssg_tone_state: [u32; 3],
+    ssg_noise_count: u32,
+    ssg_noise_state: u32,
+    ssg_envelope_count: u32,
+    ssg_envelope_state: u32,
+    ssg_sampindex: u32,
+    ssg_last: [i32; 3],
     fm: [FmChannel; 6],
     /// Timer state, in Z80 clocks (the MVS Z80 is 4 MHz; the YM2610 clock is 8 MHz).
     ///
@@ -326,11 +319,14 @@ impl Ym2610 {
             adpcm_a: [AdpcmA::default(); 6],
             adpcm_b: AdpcmB::default(),
             adpcm_b_regs: [0; 0x10],
-            ssg: [SsgTone::default(); 3],
-            ssg_volume: [0; 3],
-            ssg_noise: false,
-            ssg_noise_period: 1,
-            ssg_mixer: 0,
+            ssg_tone_count: [0; 3],
+            ssg_tone_state: [0; 3],
+            ssg_noise_count: 0,
+            ssg_noise_state: 1,
+            ssg_envelope_count: 0,
+            ssg_envelope_state: 0,
+            ssg_sampindex: 0,
+            ssg_last: [0; 3],
             fm: [FmChannel::default(); 6],
             timer_a_due: None,
             timer_b_due: None,
@@ -628,37 +624,125 @@ impl Ym2610 {
     // ---------------------------------------------------------------- SSG
 
     fn write_ssg(&mut self, reg: usize, value: u8) {
-        match reg {
-            0..=5 => {
-                let ch = reg / 2;
-                let fine = value as u16;
-                if reg % 2 == 0 {
-                    self.ssg[ch].period = (self.ssg[ch].period & 0x0F00) | fine;
-                } else {
-                    self.ssg[ch].period = (self.ssg[ch].period & 0x00FF) | ((fine & 0x0F) << 8);
-                }
-                if self.ssg[ch].period == 0 {
-                    self.ssg[ch].period = 1;
-                }
-            }
-            6 => {
-                self.ssg_noise_period = (value & 0x1F) as u16 + 1;
-                self.ssg_noise = value & 0x1F != 0;
-            }
-            7 => self.ssg_mixer = value,
-            8..=10 => {
-                self.ssg_volume[reg - 8] = value & 0x0F;
-                if std::env::var_os("KOF98_YM_TRACE").is_some() {
-                    use std::sync::atomic::{AtomicU64, Ordering};
-                    static N: AtomicU64 = AtomicU64::new(0);
-                    let n = N.fetch_add(1, Ordering::Relaxed);
-                    if n < 12 {
-                        eprintln!("[ym] SSG volume ${reg:02x} = {value:#04x}");
-                    }
-                }
-            }
-            _ => {}
+        // The SSG is a passive register file (`self.regs[0][0..0x10]`), read by `ssg_output`. The one
+        // active write is the envelope-shape register `$0D`, which resets the envelope generator.
+        let _ = value;
+        if reg == 0x0D {
+            self.ssg_envelope_state = 0;
         }
+    }
+
+    // ---- SSG (ymfm `ssg_engine` + `ssg_resampler::resample_2_9`), ported exactly ----
+
+    fn ssg_tone_period(&self, ch: usize) -> u32 {
+        (self.regs[0][ch * 2] as u32) | (((self.regs[0][ch * 2 + 1] & 0x0F) as u32) << 8)
+    }
+    fn ssg_noise_period(&self) -> u32 {
+        (self.regs[0][0x06] & 0x1F) as u32
+    }
+    fn ssg_envelope_period(&self) -> u32 {
+        (self.regs[0][0x0B] as u32) | ((self.regs[0][0x0C] as u32) << 8)
+    }
+
+    /// ymfm `ssg_engine::clock`: advance the three tone counters, the noise LFSR and the envelope.
+    fn ssg_clock(&mut self) {
+        for ch in 0..3 {
+            self.ssg_tone_count[ch] = self.ssg_tone_count[ch].wrapping_add(1);
+            if self.ssg_tone_count[ch] >= self.ssg_tone_period(ch) {
+                self.ssg_tone_state[ch] ^= 1;
+                self.ssg_tone_count[ch] = 0;
+            }
+        }
+        self.ssg_noise_count = self.ssg_noise_count.wrapping_add(1);
+        if (self.ssg_noise_count >> 1) >= self.ssg_noise_period() && self.ssg_noise_count != 1 {
+            self.ssg_noise_state ^=
+                ((self.ssg_noise_state & 1) ^ ((self.ssg_noise_state >> 3) & 1)) << 17;
+            self.ssg_noise_state >>= 1;
+            self.ssg_noise_count = 0;
+        }
+        self.ssg_envelope_count = self.ssg_envelope_count.wrapping_add(1);
+        if self.ssg_envelope_count >= self.ssg_envelope_period() {
+            self.ssg_envelope_state = self.ssg_envelope_state.wrapping_add(1);
+            self.ssg_envelope_count = 0;
+        }
+    }
+
+    /// ymfm `ssg_engine::output`: per-channel amplitude from the 32-entry table.
+    fn ssg_output(&mut self) -> [i32; 3] {
+        let shape = self.regs[0][0x0D];
+        let hold = (shape & 1) as u32;
+        let alternate = ((shape >> 1) & 1) as u32;
+        let attack = ((shape >> 2) & 1) as u32;
+        let cont = ((shape >> 3) & 1) as u32;
+        let env_state = self.ssg_envelope_state;
+        let env_volume: u32;
+        if (hold | (cont ^ 1)) != 0 && env_state >= 32 {
+            self.ssg_envelope_state = 32;
+            env_volume = if ((attack ^ alternate) & cont) != 0 {
+                31
+            } else {
+                0
+            };
+        } else {
+            let mut a = attack;
+            if alternate != 0 {
+                a ^= (env_state >> 5) & 1;
+            }
+            env_volume = (env_state & 31) ^ if a != 0 { 0 } else { 31 };
+        }
+        let mixer = self.regs[0][0x07];
+        let mut out = [0i32; 3];
+        for ch in 0..3 {
+            let noise_on = ((mixer >> (3 + ch)) & 1) as u32 | (self.ssg_noise_state & 1);
+            let tone_on = ((mixer >> ch) & 1) as u32 | self.ssg_tone_state[ch];
+            let volume = if (noise_on & tone_on) == 0 {
+                0
+            } else if ((self.regs[0][8 + ch] >> 4) & 1) != 0 {
+                env_volume
+            } else {
+                let mut v = (self.regs[0][8 + ch] & 0x0F) as u32 * 2;
+                if v != 0 {
+                    v |= 1;
+                }
+                v
+            };
+            out[ch] = SSG_AMPLITUDES[volume as usize] as i32;
+        }
+        out
+    }
+
+    /// Diagnostic: advance only the SSG path for `samples` chip samples and return each output
+    /// sample's SSG value (ymfm's `output.data[2]`), for the bit-exact comparison harness.
+    pub fn ssg_trace(&mut self, samples: usize) -> Vec<i32> {
+        (0..samples).map(|_| self.ssg_resample_step()).collect()
+    }
+
+    fn ssg_clock_and_add(&mut self, sum: &mut [i32; 3], scale: i32) {
+        self.ssg_clock();
+        self.ssg_last = self.ssg_output();
+        for i in 0..3 {
+            sum[i] += self.ssg_last[i] * scale;
+        }
+    }
+
+    /// One output sample of ymfm's `resample_2_9` (MED fidelity): 9 SSG clocks per 2 output samples,
+    /// `MixTo1` so the three tone channels sum with a 2/3 factor and divide by 9.
+    fn ssg_resample_step(&mut self) -> i32 {
+        let mut sum = [0i32; 3];
+        let odd = (self.ssg_sampindex & 1) != 0;
+        if odd {
+            for i in 0..3 {
+                sum[i] += self.ssg_last[i];
+            }
+        }
+        for _ in 0..4 {
+            self.ssg_clock_and_add(&mut sum, 2);
+        }
+        if !odd {
+            self.ssg_clock_and_add(&mut sum, 1);
+        }
+        self.ssg_sampindex = self.ssg_sampindex.wrapping_add(1);
+        (sum[0] + sum[1] + sum[2]) * 2 / (3 * 9)
     }
 
     // ---------------------------------------------------------------- ADPCM-A
@@ -1134,31 +1218,12 @@ impl Ym2610 {
             let mut mix_a = 0i32;
             let mut mix_b = 0i32;
 
-            // SSG: the three square waves, gated by the mixer and scaled by ymfm's amplitude table
-            // (`ymfm_ssg.cpp` `s_amplitudes`). The old code emitted `volume*512 - 4096`, which is a
-            // DC-offset square, and only when the volume register was non-zero — i.e. inverted.
-            let ssg_div = (CLOCK / 2) / FM_RATE;
-            let noise_state = self.ssg_noise as u32;
-            for ch in 0..3 {
-                let t = &mut self.ssg[ch];
-                t.counter = t.counter.wrapping_add(ssg_div);
-                let period = (t.period.max(1) as u32) * 16;
-                if t.counter >= period {
-                    t.counter -= period;
-                    t.level = !t.level;
-                }
-                let tone_on = (((self.ssg_mixer >> ch) & 1) as u32) | (t.level as u32);
-                let noise_on = (((self.ssg_mixer >> (ch + 3)) & 1) as u32) | noise_state;
-                if (noise_on & tone_on) == 0 {
-                    continue;
-                }
-                let volume = (self.ssg_volume[ch] as usize) * 2;
-                let volume = if volume != 0 { volume | 1 } else { 0 };
-                let v = SSG_AMPLITUDES[volume] as i32;
-                left += v;
-                right += v;
-                mix_ssg += v;
-            }
+            // SSG: ymfm `ssg_engine` clocked through the 2:9 resampler into output channel 2, then
+            // folded to mono. `ssg_resample_step` is the exact `resample_2_9` state machine.
+            let ssg = self.ssg_resample_step();
+            left += ssg;
+            right += ssg;
+            mix_ssg += ssg;
 
             // Envelope clock: ymfm advances `m_env_counter`, skipping the value whose low two bits
             // are 3, so the EG runs at 1/3 of the sample rate (the divider is `EG_CLOCK_DIVIDER`).
@@ -1342,8 +1407,6 @@ const S_SIN_TABLE: [u16; 256] = [
     22, 21, 20, 20, 19, 18, 17, 17, 16, 15, 15, 14, 13, 13, 12, 12, 11, 10, 10, 9, 9, 8, 8, 7, 7,
     7, 6, 6, 5, 5, 5, 4, 4, 4, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
-
-
 
 /// ymfm `s_detune_adjustment`, indexed by 5-bit keycode and the 3-bit detune field.
 const S_DETUNE: [[i32; 4]; 32] = [

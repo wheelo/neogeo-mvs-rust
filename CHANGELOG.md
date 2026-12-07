@@ -31,7 +31,14 @@ Dates are the day the change landed in this tree. This project ships **no game d
 - **Fixed a real FM pitch bug:** ymfm packs `block_freq = (($A4 & 0x3f) << 8) | $A0`, so `fnum` is 11
   bits and `block` is `$A4` bits 3-5 (not the datasheet's 2-4 / 0-1); we were putting notes 1-2 octaves
   high.
-- Known gaps: LFO (PM/AM) unmodelled; SSG / ADPCM gain not bit-exact.
+
+### Added
+- **SSG is now bit-exact against `ymfm`.** Ported `ymfm_ssg.cpp` + `ssg_resampler::resample_2_9`: the
+  three tone counters, the 17-bit noise LFSR, the envelope generator with its shapes, the 32-entry
+  `s_amplitudes` table, and the exact 2:9 resampler (9 clocks per 2 output samples, `(s0+s1+s2)*2/27`).
+  Verified with `scripts/ymfm_ref.cpp` (now dumps `data[2]`) vs `ssg_trace`: two tone/noise/envelope
+  sequences match **sample-for-sample (100 %, max abs diff 0)**. `docs/AUDIO-FIXES.md`.
+- Known gaps: LFO (PM/AM) unmodelled; ADPCM gain / register timing not bit-exact.
 
 ### Findings (single keyed FM channel, before the port)
 - Both chips produced the same peak (16336) but essentially uncorrelated waveforms (**r ≈ 0.01**) — the

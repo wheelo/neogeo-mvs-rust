@@ -31,10 +31,16 @@ int main(int argc, char **argv) {
     if (!seq) { std::perror("sequence"); return 1; }
     FILE *out = std::fopen(argv[2], "wb");
     if (!out) { std::perror("out"); return 1; }
+    FILE *out2 = nullptr;
+    if (argc >= 4) {
+        out2 = std::fopen(argv[3], "wb"); // SSG only (data[2]) as i32 per sample
+        if (!out2) { std::perror("out2"); return 1; }
+    }
 
     Intf intf;
     ymfm::ym2610 chip(intf, 0x3f); // all six FM channels (default 0x36 masks ch0/ch3)
     chip.set_fidelity(ymfm::OPN_FIDELITY_MED); // clock/144 == our FM_RATE (55,555 Hz)
+    std::fprintf(stderr, "[ymfm] sample_rate(8MHz)=%u\n", chip.sample_rate(8000000));
     chip.reset();
 
     char op[8];
@@ -51,10 +57,15 @@ int main(int argc, char **argv) {
                 chip.generate(&o, 1);
                 int32_t pair[2] = { o.data[0], o.data[1] };
                 std::fwrite(pair, sizeof(int32_t), 2, out);
+                if (out2) {
+                    int32_t ssg = o.data[2];
+                    std::fwrite(&ssg, sizeof(int32_t), 1, out2);
+                }
             }
         }
     }
     std::fclose(seq);
     std::fclose(out);
+    if (out2) std::fclose(out2);
     return 0;
 }

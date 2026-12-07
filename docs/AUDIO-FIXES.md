@@ -305,15 +305,16 @@ post-round song starts. See `docs/AUDIO-EVENTS.md` §19.
   at **r ≈ 0.43 at zero lag** (`scripts/audio-envelope-compare.py`), i.e. the loud/quiet shape roughly
   lines up but is not tight; our mix is quieter in the first ~60 s (≈1,000–1,600 vs MAME's ≈2,500–3,000)
   and louder around 66–87 s.
-- **FM is now bit-exact against `ymfm`.** The reference harness (`scripts/ymfm_ref.cpp` + `examples/ym_seq.rs`)
-  feeds the same register sequence to MAME's vendored `ymfm` and to this crate's `Ym2610`. After porting
-  the operator core (below), a single keyed channel and a richer multi-channel sequence (alg 0/2/4/7,
-  feedback, several pitches) both reproduce ymfm's raw output **sample-for-sample: 100 % identical,
-  max abs diff 0**. The remaining difference in the full-game envelope (r ≈ 0.47 vs MAME) is *not* the
-  FM synth — it is SSG, ADPCM gain, LFO (unimplemented), and the two emulators' slightly different
-  register *timing*.
+- **FM and SSG are now bit-exact against `ymfm`.** The reference harness (`scripts/ymfm_ref.cpp` +
+  `examples/ym_seq.rs`) feeds the same register sequence to MAME's vendored `ymfm` and to this crate's
+  `Ym2610`. After porting the operator core and the SSG engine + 2:9 resampler (below), a single keyed
+  channel, a multi-channel FM sequence (alg 0/2/4/7, feedback), and two SSG sequences (tone + noise +
+  envelope) all reproduce ymfm's raw output **sample-for-sample: 100 % identical, max abs diff 0** (FM
+  compared on `data[0]/data[1]`, SSG on `data[2]`). The remaining difference in the full-game envelope
+  (r ≈ 0.46 vs MAME) is *not* the FM/SSG synth — it is ADPCM gain, LFO (unimplemented), and the two
+  emulators' slightly different register *timing*.
 
-## FM: the ymfm port (done) and the harness
+## FM, SSG: the ymfm port (done) and the harness
 
 `scripts/ymfm_ref.cpp` builds against MAME's vendored `ymfm` (`games/mame/3rdparty/ymfm`) and dumps the
 chip's raw FM output for a register sequence; `examples/ym_seq.rs` feeds the **same** `w/g` sequence to
@@ -351,8 +352,14 @@ We had read the datasheet layout, which put every note 1-2 octaves high; the har
 `block_freq = 0x1269` where we computed `0x2269`). `fm_pitch_matches_the_opn_formula` now targets the
 correct packing.
 
-**Still open for full-game parity:** LFO (PM/AM) is not modelled, and SSG / ADPCM gain / register timing
-are not bit-exact — only the FM operator core is.
+The harness also dumps **SSG** (ymfm `output.data[2]`); `cargo run --example ym_seq` with `KOF98_SSG_ONLY=1`
+prints our `ssg_trace` value for the same samples. The SSG port (`ymfm_ssg.cpp` + `resample_2_9`): the three
+tone counters, the 17-bit noise LFSR (`noise_state ^= (bit0 ^ bit3) << 17; >>= 1`), the envelope generator
+with its shapes, the 32-entry `s_amplitudes` table, and the exact `resample_2_9` state machine (9 SSG
+clocks per 2 output samples, divisor 9, `MixTo1` → `(s0+s1+s2)*2/27`). All bit-exact.
+
+**Still open for full-game parity:** LFO (PM/AM) is not modelled, and ADPCM gain / register timing are not
+bit-exact — FM and SSG synthesis are.
 
 ## How to reproduce any of this
 
