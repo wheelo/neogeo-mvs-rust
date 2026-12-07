@@ -527,7 +527,7 @@ impl Z80Bus for Sound {
                 self.command
             }
             0x04..=0x07 => {
-                let status = self.ym.status(low, self.z80.cycles);
+                let status = self.ym.status(low, self.step_clock);
                 let cyc = self.step_clock;
                 self.event("R04", cyc, status as u16);
                 // The YM2610 raises its IRQ on a timer expiry and the drivers run their main loop off
@@ -540,7 +540,13 @@ impl Z80Bus for Sound {
             0x08..=0x0B => {
                 const UNIT: [u32; 4] = [0x800, 0x1000, 0x2000, 0x4000];
                 let window = (port as u8 & 3) as usize;
-                self.banks[window] = (self.z80.port_high as u32).wrapping_mul(UNIT[window]);
+                // The bank value is the *high byte of the port address* (`LD A,bank / IN A,(n)` puts
+                // it in A, `IN r,(C)` in B); the Z80 hands it in `port`'s high byte. Reading it back
+                // from `self.z80` is wrong here: the executing CPU is moved out into a local during
+                // `step` (see `run`), so `self.z80` is a fresh dummy whose `port_high` is always 0.
+                // That made every bank select write 0 and every `$8000-$FFFF` window read offset 0,
+                // so the driver played garbage song pointers and the match went silent.
+                self.banks[window] = ((port >> 8) as u32).wrapping_mul(UNIT[window]);
                 0
             }
             _ => 0,
@@ -648,20 +654,42 @@ mod tests {
 
     #[test]
     fn banking_uses_the_port_high_byte_and_the_rom_size() {
-        let mut m1 = vec![0u8; 0x8000];
+        // Distinct bytes, so a wrong window or bank cannot accidentally pass.
+        let mut m1 = vec![0u8; 0x10000];
         for (i, b) in m1.iter_mut().enumerate() {
-            *b = i as u8;
+            *b = (i as u8) ^ ((i >> 8) as u8) ^ 0xA5;
         }
         let mut s = Sound::new(m1.clone());
-        // IN A,(8) with A = 1 selects bank 1*0x2000 = 0x2000 for the $C000 window.
-        s.z80.port_high = 1;
-        let _ = s.port_in(0x0008);
-        assert_eq!(s.read(0xC000), m1[0x2000]);
-        // And bank 0x1E*0x800 for the $F000 window is masked by the file size.
-        s.z80.port_high = 0x1E;
-        let _ = s.port_in(0x0008 | 0x0000);
+        // `LD A,bank / IN A,(n)`: the bank is the high byte of the port *address*, which `port_in`
+        // receives in the port argument. Port `$08` is the `$F000` (2 KiB) window (window 0), so
+        // bank 1 selects offset `1 * 0x800`.
+        let _ = s.port_in((1u16 << 8) | 0x08);
+        assert_eq!(s.read(0xF000), m1[0x800]);
+        // Bank `0x1E * 0x800` is masked by the file size.
+        let _ = s.port_in((0x1Eu16 << 8) | 0x08);
         let off = (0x1E * 0x800) & (m1.len() - 1);
         assert_eq!(s.read(0xF000), m1[off]);
+    }
+
+    #[test]
+    fn a_bank_select_executed_by_the_running_driver_takes_effect() {
+        // The bug this pins: during `run` the Z80 is moved out of `self.z80` into a local, so a bank
+        // select that read `self.z80.port_high` saw a fresh 0 and always chose bank 0. Reading the
+        // *taken* bank in the same frame is what the real driver's song lookups rely on.
+        // Program: `LD A,$01 / IN A,($08)` (bank 1 in the $F000 window), read $F000, store to RAM.
+        let mut m1 = vec![0u8; 0x1000];
+        m1[0x800] = 0x42; // bank 1 of the $F000 window; bank 0 would see the program bytes
+        let prog = [
+            0x3E, 0x01, 0xDB, 0x08, 0x3A, 0x00, 0xF0, 0x32, 0x00, 0xF8, 0x76,
+        ];
+        m1[..prog.len()].copy_from_slice(&prog);
+        let mut s = Sound::new(m1);
+        s.run(2_000);
+        assert_eq!(
+            s.ram_byte(0xF800),
+            0x42,
+            "the bank selected by IN A,($08) must be used by the same frame's read"
+        );
     }
 
     #[test]

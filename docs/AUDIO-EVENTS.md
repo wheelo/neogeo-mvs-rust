@@ -894,3 +894,53 @@ needs after a `$03` re-entry**: the re-entry runs `$0FFE` → `JP $0000` → `$0
 `$F800..$FDDD` and re-initialises. Comparing the driver's RAM right after that clear with the state it
 had before the wipe (a `KOF98_SNAP_AT` diff of `$F800-$FFFF` is enough) will show which initialisation
 the model is missing — that is what leaves every later command silent.
+
+## 19. The real bug: ROM bank selects read a moved-out Z80, so every banked window read offset 0
+
+§18 pointed at "what the driver needs after a `$03` re-entry". That was the wrong tree. The driver
+*was* re-entering; the failure was that **every read through a banked ROM window returned offset 0**, so
+song data and song pointers decoded as garbage.
+
+### 19.1 The symptom, measured precisely
+
+- `$1DB0` (the note-off "mute one channel" routine) burned ~78 % of a frame at f1500: the Z80 PC
+  histogram put ~3,938 of ~5,000 samples in bucket `$1db0`. The command queue (`$FD25`, indices
+  `$FD66`/`$FD67`) stopped draining (`rd` frozen at `$0b` while `wr` kept growing), so no song started
+  after f≈1380 — hence the silence from second 24 on.
+- A sequential trace showed the interpreter jumping to `$1D72`, the *middle* of `JP Z,$10B3`. At `$1D72`
+  the bytes `10 FE` are `DJNZ $1D72` (a delay loop), so it spun, fell through into `$1DA5`/`$1DB0`, and
+  treated the dispatch index (`A=$3A`) as a channel count (222 iterations per call).
+- That index came from the music interpreter's 4-byte jump table at `$1C8A`, which has exactly **53
+  entries (0..52)**; `$1C76: JP (HL)` indexes it as `$1C8A + A*4`. Index `$3A` (58) is out of range, so
+  `JP (HL)` landed *past* the table, into `$1D72`. The ROM has no bounds check, so a correct run can
+  never feed it 53+; ours did.
+- Tracing the dispatch byte back: the opcode was read from a *song pointer* that pointed into **code**
+  (`$1A01`, `$0066`, `$26AE`, …). Each channel's script pointer is loaded from a per-song pointer table
+  (`$1189`: `LD E,(HL) / LD D,(HL+1)`, eleven channels, stride `$27`), whose base is the song struct at
+  `song+14`.
+
+### 19.2 Root cause
+
+Those song structs live in the **banked ROM windows** (`$8000-$FFFF`). The bank for each window is
+selected with `LD A,bank / IN A,($08..$0B)`. But `Sound::port_in` computed the bank from
+`self.z80.port_high`, and `run` moves the executing Z80 out into a local (`mem::replace(&mut self.z80,
+Z80::new())`) so the `Z80Bus` callbacks can borrow the board. `self.z80` during `step` is therefore a
+fresh dummy whose `port_high` is **always 0**. Every bank select wrote bank 0, so every `$8000-$FFFF`
+window read from ROM offset 0 — the reset/boot code — instead of the intended page. Song structs decoded
+to code addresses, the interpreter walked code as a script, hit an out-of-range opcode, and wedged in
+`$1D72`/`$1DB0`, starving the command queue.
+
+The Z80 already hands the correct high byte in the port argument (`(A<<8)|n` for `IN A,(n)`, `(B<<8)|C`
+for `IN r,(C)`), so reading `port >> 8` is correct. The same move-out also made the YM timer status read
+see `self.z80.cycles == 0`; it now uses `self.step_clock`.
+
+### 19.3 Fix and what it changes
+
+`port_in` now uses `(port >> 8)` for the bank and `self.step_clock` for the YM status. With real ROMs
+the 101-second run now has audio **throughout** (before: only seconds 7-24). At 2,000 frames the loader
+`start` counter goes 1 → 9, note-on/note-off 34/7897 → 214/177, and frame 1500's PC histogram returns to
+the main loop (`$0130/$0120/$0140`) instead of `$1db0`. The four re-selects the driver issues
+(`$1E/$0E/$06/$02`) are exactly the power-on banks, so the fix restores the mapping the driver expects.
+
+A regression test (`a_bank_select_executed_by_the_running_driver_takes_effect`) runs a tiny M1 that does
+`LD A,$01 / IN A,($08)` and then reads `$F000`; it fails on the old code and passes on the new one.
