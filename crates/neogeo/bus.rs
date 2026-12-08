@@ -146,6 +146,9 @@ pub struct Mvs {
     pub protection: bool,
     /// 0 = no handshake requested, 1 after a $0090 write, 2 after $00F0.
     pub prot_state: u8,
+    /// How many times the cartridge protection latch was written (`$20aaaa`). Diagnostic: the
+    /// encrypted KOF '98 program probes it, the decrypted repack does not.
+    pub prot_writes: u64,
     /// Level-held interrupt state, MAME `neogeo.cpp`: VBlank (IRQ1), display-position (IRQ2) and the
     /// power-on IRQ3. A pending flag stays set until the 68k writes `$3C000C` to acknowledge it, so an
     /// interrupt raised while the mask blocks delivery is not lost.
@@ -252,6 +255,7 @@ impl Mvs {
             cart_banked_reads: 0,
             last_bank_write: 0,
             protection: false,
+            prot_writes: 0,
             prot_state: 0,
             vblank_pending: false,
             raster_pending: false,
@@ -383,9 +387,10 @@ impl Mvs {
 
     /// Give the board both sound programs: the cartridge's `M1` and the BIOS's `sm1.sm1` (the one
     /// the Z80 runs at power-on; the boot code switches to the cartridge's later).
-    pub fn set_sound_roms(&mut self, m1: Vec<u8>, sm1: Vec<u8>) {
+    pub fn set_sound_roms(&mut self, m1: Vec<u8>, sm1: Vec<u8>, samples: Vec<u8>) {
         self.sound = crate::sound::Sound::new(m1);
         self.sound.set_bios_sound(sm1);
+        self.sound.set_samples(samples);
     }
 
     /// Give the board its system ROM. `sfix` is the BIOS fix ROM (optional).
@@ -405,6 +410,16 @@ impl Mvs {
     /// The YM2610 is register-driven, so this must be called while the Z80 keeps writing it; the
     /// `audio` command does exactly that, frame by frame.
     pub fn render_audio(&mut self, set: &crate::roms::RomSet, frames: usize) -> Vec<i16> {
+        // `KOF98_AUDIO_CHIP_RATE=1`: hand back the chip's own 55,555 Hz samples instead of the 48 kHz
+        // resample. Diagnostic: it separates noise that is in the synthesis from noise the linear
+        // resampler adds (it has no anti-alias filter).
+        if std::env::var_os("KOF98_AUDIO_CHIP_RATE").is_some() {
+            let chip = (frames as f64 * crate::ym2610::FM_RATE as f64
+                / crate::audio::SAMPLE_RATE as f64)
+                .ceil() as usize
+                + 2;
+            return self.sound.ym.render_at(&set.samples, chip);
+        }
         let mut out = Vec::with_capacity(frames * 2);
         self.sound.ym.render(&set.samples, frames, &mut out);
         out
@@ -534,6 +549,7 @@ impl Mvs {
         ) || (addr & 1 == 1 && (0x300000..=0x31FFFF).contains(&addr) && addr & 0x80 == 0)
     }
     fn protection_write(&mut self, value: u16) {
+        self.prot_writes += 1;
         match value {
             0x0090 => self.prot_state = 1,
             0x00F0 => self.prot_state = 2,
@@ -630,8 +646,15 @@ impl Bus for Mvs {
                     self.cart_read_log.push(addr);
                 }
                 let a = addr & !1;
-                // The protection latch answers the header handshake before the ROM is consulted.
-                if self.protection {
+                // The protection latch answers the header handshake, and MAME installs it on the
+                // **four bytes `$00100-$00103` only** (`space.install_read_handler(0x00100, 0x00103,
+                // protection_r)`), so once the game has put it in state 1 or 2 every *other* cartridge
+                // read must still come from the ROM. Consulting it across the whole ROM range made
+                // `protection_read` return `$4e45`/`$4f2d` for every address (its `offset` argument
+                // only distinguishes `$100` from "anything else"), which destroyed execution and left
+                // KOF '98 halting on `illegal instruction 0x4f2d` — with the board answering `$4f2d`
+                // for every ROM address, exactly as the diagnostic showed.
+                if self.protection && (0x000100..=0x000103).contains(&addr) {
                     if let Some(w) = self.protection_read(a) {
                         return w;
                     }
@@ -835,9 +858,9 @@ impl Bus for Mvs {
 
     fn write16(&mut self, addr: u32, value: u16) {
         let addr = addr & 0x00FF_FFFF; // see read16: the bus is 24 bits wide
-        // The sound queue holds **16-bit entries**: the enqueue stores a word at `$10D940 + index`
-        // and the M1's `$7A46` drains it a byte at a time, so each entry is a command plus a
-        // parameter.
+                                       // The sound queue holds **16-bit entries**: the enqueue stores a word at `$10D940 + index`
+                                       // and the M1's `$7A46` drains it a byte at a time, so each entry is a command plus a
+                                       // parameter.
         if (0x10D938..=0x10D94F).contains(&addr) && std::env::var_os("KOF98_CMD_TRACE").is_some() {
             // The return address on the 68k stack names the routine that enqueued the entry.
             let sp = self.cpu_sp as usize;
@@ -934,6 +957,12 @@ impl Mvs {
     /// Debug poke: write one byte to work RAM or backup RAM, ignoring the backup lock. Used by
     /// `KOF98_POKE=<addr>:<val>[,...]` to reproduce the RAM values the MAME cheat files set (e.g.
     /// credits at `$D00034`) while we drive the menus.
+    /// Diagnostic read, straight through the board's own decoder: used to show what the CPU
+    /// actually fetched, which is not always what the ROM image holds.
+    pub fn debug_read16(&mut self, addr: u32) -> u16 {
+        self.read16(addr)
+    }
+
     pub fn debug_poke(&mut self, addr: u32, val: u8) {
         let addr = addr & 0x00FF_FFFF;
         if (0x100000..=0x1FFFFF).contains(&addr) {
@@ -1228,6 +1257,35 @@ impl Pad {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_protection_latch_only_answers_the_header_window() {
+        // MAME installs the latch on `$00100-$00103` only. Applying it across the whole cartridge
+        // range made it answer `$4e45`/`$4f2d` for every ROM read once the game reached state 1 or 2,
+        // which sent KOF '98's PC into the weeds and stopped it on `illegal instruction 0x4f2d`.
+        let mut mvs = Mvs::new(vec![0x11; 0x100]);
+        mvs.protection = true;
+        mvs.bios_vectors = false;
+        let mut p = vec![0u8; 0x500000];
+        p[0x100] = 0x4E;
+        p[0x101] = 0x45;
+        p[0x102] = 0x4F;
+        p[0x103] = 0x2D;
+        p[0x0F6276] = 0x34;
+        p[0x0F6277] = 0xC0;
+        mvs.cart.program = p;
+        // State 2 asks the latch for the handshake words.
+        mvs.write16(0x20AAAA, 0x00F0);
+        assert_eq!(mvs.prot_state, 2);
+        assert_eq!(mvs.read16(0x000100), 0x4E45, "the latch answers $100");
+        assert_eq!(mvs.read16(0x000102), 0x4F2D, "and $102");
+        // Anywhere else in the cartridge the ROM is what is read - not the latch.
+        assert_eq!(
+            mvs.read16(0x0F6276),
+            0x34C0,
+            "a ROM word outside $100-$103 must not be replaced by the handshake"
+        );
+    }
 
     /// The presenters hand the board one 16-bit mask. Coin and start are read from the status bytes
     /// (`$320001`/`$380001`) through `pads1`, not from the direction/button word — so the mask has to be

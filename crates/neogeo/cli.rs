@@ -281,6 +281,19 @@ fn cmd_verify(args: &[String], game: Game) -> Result<(), String> {
     let (roms, _) = flags(args)?;
     let set = load(&roms, game)?;
     print!("{}", set.report());
+    // `KOF98_DUMP_PROGRAM=<path>`: write the *processed* program image (word-swapped, and decrypted
+    // when the cartridge carries the protection). Comparing it between the two ROM layouts is the
+    // only direct check of `decrypt_kof98`, which is behind the KOF '98 halt on the MAME set.
+    if let Ok(path) = std::env::var("KOF98_DUMP_PROGRAM") {
+        std::fs::write(&path, &set.program).map_err(|e| format!("cannot write {path}: {e}"))?;
+        println!(
+            "\nwrote {} ({} bytes; fixed bank {} KiB, protection {})",
+            path,
+            set.program.len(),
+            set.p1_size / 1024,
+            set.protection
+        );
+    }
     println!(
         "\nAll parts present and correctly sized. The CRC-32s above can be compared with MAME's\n\
          software list entry for {} (e.g. the {}-m1.m1 CRC), which is how this project states\n\
@@ -1050,9 +1063,32 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
         .or_else(|| std::env::var("KOF98_BIOS").ok().map(PathBuf::from))
         .ok_or("--bios <dir> is required: the board must boot the system ROM to start the sound driver")?;
     let bios = crate::roms::Bios::load(&bios_path).map_err(|e| e.0)?;
+    // Say which system ROM was picked: a real `neogeo.zip` holds eight candidates (`sp-s2.sp1`,
+    // `sp-s.sp1`, `sp-e.sp1`, `sp-j2.sp1`, `sp-u2.sp1`, `sp-45.sp1`, `sp1.jipan.1024`, …) and the
+    // loader takes the first present from a priority list. Silence there means "which board am I
+    // running" is unanswerable from the output.
+    println!(
+        "system ROM: {} ({} KiB, sound program {}, zoom table {})",
+        bios.source.display(),
+        bios.program.len() / 1024,
+        if bios.sound.is_empty() {
+            "absent".to_string()
+        } else {
+            format!("{} KiB", bios.sound.len() / 1024)
+        },
+        if bios.l0.is_empty() {
+            "absent".to_string()
+        } else {
+            format!("{} KiB", bios.l0.len() / 1024)
+        }
+    );
     mvs.set_l0(bios.l0.clone());
     mvs.set_bios(bios.program, bios.fix.clone());
-    mvs.set_sound_roms(set.sound_program.clone(), bios.sound.clone());
+    mvs.set_sound_roms(
+        set.sound_program.clone(),
+        bios.sound.clone(),
+        set.samples.clone(),
+    );
     let mut cpu = M68k::new();
     cpu.reset(&mut mvs);
 
@@ -1086,6 +1122,13 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok());
     let snap_path = std::env::var("KOF98_SNAP_PATH").ok();
+    // `KOF98_SND_SNAP_AT=<frame>` + `KOF98_SND_SNAP_PATH=<file>`: dump the Z80's 2 KiB of sound RAM.
+    // Comparing that file before and after a `$03` re-entry shows which initialisation the driver
+    // performs (and, by omission, what the model still misses).
+    let snd_snap_frame = std::env::var("KOF98_SND_SNAP_AT")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok());
+    let snd_snap_path = std::env::var("KOF98_SND_SNAP_PATH").ok();
     // `KOF98_STATE_EVERY=<n>`: print the compact state + BGM pointers every n frames.
     let state_every = std::env::var("KOF98_STATE_EVERY")
         .ok()
@@ -1157,7 +1200,34 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
         const AUDIO_CHUNK: u64 = 4_000; // 68k clocks
         const CYCLES_PER_48K: u64 = 250; // 12 MHz / 48 kHz
         while since < FRAME_CYCLES {
-            let cycles = cpu.step(&mut mvs).map_err(|e| format!("{e}"))?;
+            let cycles = cpu.step(&mut mvs).map_err(|e| {
+                if let CpuError::Illegal { pc, .. } = e {
+                    let hist: Vec<String> = mvs
+                        .pc_history()
+                        .iter()
+                        .map(|p| format!("{p:#08x}"))
+                        .collect();
+                    eprintln!("  last PCs: {}", hist.join(" "));
+                    let img: Vec<String> = (0..8u32)
+                        .map(|i| {
+                            let a = (pc + i * 2) as usize;
+                            let w = mvs
+                                .cart
+                                .program
+                                .get(a..a + 2)
+                                .map(|b| u16::from_be_bytes([b[0], b[1]]))
+                                .unwrap_or(0);
+                            format!("{:06x}={:04x}", pc + i * 2, w)
+                        })
+                        .collect();
+                    eprintln!("  program image at the fault: {}", img.join(" "));
+                    let bus: Vec<String> = (0..4u32)
+                        .map(|i| format!("{:06x}={:04x}", pc + i * 2, mvs.debug_read16(pc + i * 2)))
+                        .collect();
+                    eprintln!("  board returns:  {}", bus.join(" "));
+                }
+                format!("{e}")
+            })?;
             if let Some(vram) = mvs.blank_hit.take() {
                 // The sprite blanking write: dump the whole register file so the copy's source and
                 // destination pointers (A0/A1) can be read; then watch that source with
@@ -1251,7 +1321,7 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
                     mvs.pads1.coin,
                 );
                 eprintln!(
-                    "[snd] f{board_frame}: fdba($FDBA)={:02x} reply={:02x} rep_reads={} status_reads={} fa1d={:02x} fa1e={:04x} fd18={:02x} fd17={:02x}",
+                    "[snd] f{board_frame}: fdba($FDBA)={:02x} reply={:02x} rep_reads={} status_reads={} fa1d={:02x} fa1e={:04x} fd18={:02x} fd17={:02x} q_rd={:02x} q_wr={:02x} sr={:02x} sw={:02x}",
                     mvs.sound.ram_byte(0xFDBA),
                     mvs.sound.reply(),
                     mvs.sound_reply_reads,
@@ -1260,6 +1330,19 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
                     u16::from_le_bytes([mvs.sound.ram_byte(0xFA1E), mvs.sound.ram_byte(0xFA1F)]),
                     mvs.sound.ram_byte(0xFD18),
                     mvs.sound.ram_byte(0xFD17),
+                    mvs.sound.ram_byte(0xFD66),
+                    mvs.sound.ram_byte(0xFD67),
+                    mvs.sound.ram_byte(0xFDDB),
+                    mvs.sound.ram_byte(0xFDDC),
+                );
+            }
+        }
+        if snd_snap_frame == Some(board_frame) {
+            if let Some(p) = &snd_snap_path {
+                std::fs::write(p, mvs.sound.ram()).ok();
+                eprintln!(
+                    "[sndsnap] wrote {} bytes of sound RAM to {p}",
+                    mvs.sound.ram().len()
                 );
             }
         }
@@ -1315,10 +1398,14 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
     }
 
     let out = opts.wav.clone().ok_or("--wav <file> is required")?;
-    std::fs::write(
-        &out,
-        crate::util::Wav::encode(crate::audio::SAMPLE_RATE, 2, &pcm),
-    )
+    // The diagnostic chip-rate path produces 55,555 Hz samples, so the header must say so or the
+    // file would play back slow.
+    let wav_rate = if std::env::var_os("KOF98_AUDIO_CHIP_RATE").is_some() {
+        crate::ym2610::FM_RATE
+    } else {
+        crate::audio::SAMPLE_RATE
+    };
+    std::fs::write(&out, crate::util::Wav::encode(wav_rate, 2, &pcm))
     .map_err(|e| format!("cannot write {}: {e}", out.display()))?;
 
     // Report what came out, so "did it make a sound?" is answered by numbers, not by hope.
@@ -1379,6 +1466,8 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
             (0x0BAF, "cmd2-stop"),
             (0x0BA1, "cmd3-play"),
             (0x0F07, "play-routine"),
+            (0x11E0, "writes $FD6C"),
+            (0x206F, "writes $FD1A"),
             (0x1629, "epilogue"),
         ]
         .iter()
@@ -1540,6 +1629,15 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
             );
         }
     }
+    if std::env::var_os("KOF98_Z80_PC_SAMPLE").is_some() {
+        let hot: Vec<String> = mvs
+            .sound
+            .z80_hot_buckets()
+            .iter()
+            .map(|&(a, n)| format!("${a:04x}x{n}"))
+            .collect();
+        println!("z80 pc buckets: {}", hot.join(" "));
+    }
     let st = mvs.sound.ym.stats;
     println!(
         "ym2610 writes: SSG {}, FM {} (key-ons {}), ADPCM-A {} (key-ons {}), ADPCM-B {} (key-ons {})",
@@ -1611,6 +1709,132 @@ fn cmd_audio(args: &[String], game: Game) -> Result<(), String> {
             }
         }
     }
+    // `KOF98_DUMP_VRAM=<path>`: write the board's VRAM (65536 u16 LE) followed by the *visible*
+    // palette (4096 u16 LE), so another emulator can be given the same renderer inputs. Comparing
+    // two emulators' *screens* at the same frame can never be exact (their CPUs diverge); comparing
+    // their renderers on identical VRAM/palette can.
+    if let Ok(path) = std::env::var("KOF98_DUMP_VRAM") {
+        let mut bytes = Vec::with_capacity((mvs.vram.len() + 4096) * 2);
+        for w in mvs.vram.iter() {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        for w in mvs.visible_palette().iter().take(4096) {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        // The two pieces of render-time state that are not in VRAM or the palette: the sprite
+        // auto-animation counter (it substitutes into tile codes) and whether animation is off. A
+        // cross-renderer comparison is only meaningful if both sides use the same counter.
+        bytes.extend_from_slice(&(mvs.anim_counter as u16).to_le_bytes());
+        bytes.extend_from_slice(&(mvs.anim_disabled as u16).to_le_bytes());
+        std::fs::write(&path, &bytes).map_err(|e| format!("cannot write {path}: {e}"))?;
+        println!(
+            "wrote {} ({} VRAM + 4096 palette words, bank {}, anim counter {}, disabled {})",
+            path,
+            mvs.vram.len(),
+            mvs.palette_bank,
+            mvs.anim_counter,
+            mvs.anim_disabled
+        );
+    }
+    // `KOF98_FIX_DUMP=1`: print the FIX tile map (one line per non-empty row) and which S-ROM the
+    // layer is reading. "The text is missing" is either "the game never wrote it" (tile code 0) or
+    // "we are reading the wrong glyph ROM" (a code that does not exist there renders blank); the
+    // codes tell those apart.
+    if std::env::var_os("KOF98_FIX_DUMP").is_some() {
+        println!(
+            "fix layer: source={} rows={} cart_srom={} bytes bios_srom={} bytes",
+            if mvs.fix_from_bios { "bios" } else { "cart" },
+            crate::SCREEN_H / 8,
+            set.fix.len(),
+            mvs.bios_fix.len()
+        );
+        for row in 0..(crate::SCREEN_H as usize / 8) {
+            let codes: Vec<u16> = (0..(crate::SCREEN_W as usize / 8))
+                .map(|col| mvs.vram[crate::bus::VRAM_FIX as usize + col * 32 + row] & 0x0FFF)
+                .collect();
+            if codes.iter().any(|&c| c != 0) {
+                let s: Vec<String> = codes.iter().map(|c| format!("{c:03x}")).collect();
+                println!("  fix row {row:02}: {}", s.join(" "));
+            }
+        }
+    }
+    // `KOF98_SPRITE_DUMP=1`: summarise the sprite list — how many entries are active, and which use
+    // vertical zoom or the sticky form. "Is the zoom path even exercised here" is otherwise a guess,
+    // and zoom is the one sprite path with no test coverage.
+    if std::env::var_os("KOF98_SPRITE_DUMP").is_some() {
+        use crate::bus::VRAM_WORDS;
+        let get = |i: usize| -> u16 { mvs.vram.get(i).copied().unwrap_or(0) };
+        let mut active = 0usize;
+        let mut zoomed = Vec::new();
+        let mut sticky = 0usize;
+        for n in 0..381usize {
+            let y_control = get(0x8200 | n);
+            if y_control & 0x0040 != 0 {
+                continue; // continuation
+            }
+            let rows = y_control & 0x3F;
+            if rows == 0 {
+                continue;
+            }
+            active += 1;
+            let zoom_y = (get(0x8000 | n) & 0xFF) as u8;
+            if rows >= 0x20 {
+                sticky += 1;
+            }
+            if zoom_y != 0xFF {
+                zoomed.push(format!(
+                    ">{n}:y={} rows={rows:02x} zoom_y={zoom_y:02x}",
+                    0x200 - (y_control >> 7)
+                ));
+            }
+        }
+        println!(
+            "sprites: {active} active, {sticky} sticky, {} with vertical zoom (vram {} words)",
+            zoomed.len(),
+            VRAM_WORDS
+        );
+        if !zoomed.is_empty() {
+            println!("  zoomed: {}", zoomed.join(" "));
+        }
+        // Tile codes vs what the sprite ROM can address: a code that reaches past the array reads as
+        // transparent, and a *systematically* wrong range is the signature of a ROM layout mistake
+        // (this is what KOF '97's broken sprite layer needs to be told apart from a game-state bug).
+        let (mut lo, mut hi) = (u32::MAX, 0u32);
+        let mut over = 0usize;
+        let capacity = (set.sprites.len() / 128) as u32;
+        for n in 0..381usize {
+            let y_control = get(0x8200 | n);
+            if y_control & 0x0040 != 0 || y_control & 0x3F == 0 {
+                continue;
+            }
+            let zoom_control = get(0x8000 | n);
+            let zoom_y = (zoom_control & 0xFF) as u8;
+            let rows = y_control & 0x3F;
+            let y = 0x200 - (y_control >> 7) as i32;
+            let _ = rows;
+            for tile in 0..0x20usize {
+                let attr = get((n << 6) | (tile * 2) + 1);
+                let code = (((attr as u32) << 12) & 0xF_0000) | get((n << 6) | (tile * 2)) as u32;
+                let _ = (y, zoom_y);
+                lo = lo.min(code);
+                hi = hi.max(code);
+                if code >= capacity {
+                    over += 1;
+                }
+            }
+        }
+        println!(
+            "  sprite tile codes: min 0x{lo:05x} max 0x{hi:05x}; ROM holds {capacity} tiles; {over} codes past the end"
+        );
+    }
+    println!(
+        "protection latch: enabled={} writes={} state={} | p1_size={} KiB bank={}",
+        mvs.protection,
+        mvs.prot_writes,
+        mvs.prot_state,
+        mvs.cart.p1_size / 1024,
+        mvs.bank
+    );
     println!(
         "audio: {frames} frames -> {} samples @ {} Hz stereo, peak {peak}, rms {rms:.1}, {non_zero} non-zero",
         pcm.len() / 2,
@@ -1754,7 +1978,11 @@ fn cmd_hd_check(args: &[String], game: Game) -> Result<(), String> {
         let bios = crate::roms::Bios::load(&p).map_err(|e| e.0)?;
         mvs.set_l0(bios.l0.clone());
         mvs.set_bios(bios.program, bios.fix.clone());
-        mvs.set_sound_roms(set.sound_program.clone(), bios.sound.clone());
+        mvs.set_sound_roms(
+        set.sound_program.clone(),
+        bios.sound.clone(),
+        set.samples.clone(),
+    );
     }
     let mut cpu = M68k::new();
     cpu.reset(&mut mvs);
@@ -1976,6 +2204,14 @@ fn render_frame_png(
     let mut lspc = crate::video::Lspc::new();
     lspc.set_zoom_rom(&mvs.l0);
     lspc.set_animation(mvs.anim_counter, mvs.anim_disabled);
+    // `KOF98_LAYERS=sprites|fix`: draw only one layer. "Which layer is misplaced" is unanswerable
+    // from a composite frame; one layer at a time is a measurement (the video twin of
+    // `KOF98_AUDIO_SOLO`).
+    match std::env::var("KOF98_LAYERS").unwrap_or_default().as_str() {
+        "sprites" => lspc.fix_on = false,
+        "fix" => lspc.sprites_on = false,
+        _ => {}
+    }
     let fix_rom: &[u8] = if mvs.fix_from_bios && !mvs.bios_fix.is_empty() {
         &mvs.bios_fix
     } else {
@@ -2040,7 +2276,11 @@ fn cmd_run(args: &[String], game: Game) -> Result<(), String> {
             if bios.sound.is_empty() {
                 eprintln!("note: the set has no sm1.sm1 (BIOS sound program); the Z80 starts on the cartridge's M1");
             }
-            mvs.set_sound_roms(set.sound_program.clone(), bios.sound.clone());
+            mvs.set_sound_roms(
+        set.sound_program.clone(),
+        bios.sound.clone(),
+        set.samples.clone(),
+    );
             let (which, len, first) = mvs.sound.rom_debug();
             eprintln!("Z80 runs {which} ({len} bytes), first bytes {first:02x?}");
             // With a system ROM the board starts in it, exactly as the hardware does.
@@ -2535,6 +2775,21 @@ fn execute(cpu: &mut M68k, mvs: &mut Mvs, limit: u64, input: Option<&InputScript
                 }
             }
             Err(e) => {
+                // An illegal instruction almost always means the PC was sent somewhere it should not
+                // have been, so the last few fetch addresses are the useful part of the report.
+                if matches!(e, CpuError::Illegal { .. }) && !ring.is_empty() {
+                    let trace: Vec<String> = ring
+                        .iter()
+                        .rev()
+                        .take(16)
+                        .rev()
+                        .map(|p| format!("{p:#08x}"))
+                        .collect();
+                    eprintln!(
+                        "  last PCs before the illegal instruction: {}",
+                        trace.join(" ")
+                    );
+                }
                 error = Some(e);
                 break;
             }

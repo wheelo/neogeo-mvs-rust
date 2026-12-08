@@ -204,7 +204,7 @@ impl Kof98 {
             }
         }
         // Always give the board both programs: the cartridge M1 and (when a system ROM was found) sm1.
-        mvs.set_sound_roms(set.sound_program.clone(), bios_sound);
+        mvs.set_sound_roms(set.sound_program.clone(), bios_sound, set.samples.clone());
         if !bios_loaded {
             log_line("no system ROM found (KOF98_BIOS, or a bios/ folder beside the ROMs):                       the board cannot start the game; showing cartridge art and the audio self-test");
         }
@@ -254,11 +254,11 @@ impl Kof98 {
         // 12 MHz / 59.19 Hz ≈ 202,780 cycles; the interpreter reports its own cost per opcode, so
         // a frame is "run until that many cycles have gone by". A board without a system ROM stops
         // immediately, which is why the picture stays the LSPC's own output for now.
-        // 200,000 cycles is one MVS frame at 12 MHz / 59.19 Hz; the speed setting scales it.
+        //
         // One MVS frame is `FRAME_CYCLES` (12 MHz / 59.19 Hz = 202,780), the same constant the CLI and
         // the raster timer use. This used to be a hard-coded 200,000, which ran the cartridge ~1.4%
         // short of every real frame; using the board's own constant keeps the two paths identical.
-        let budget = (200_000.0 * self.speed.clamp(0.1, 4.0)) as u32;
+        let budget = (crate::bus::FRAME_CYCLES as f32 * self.speed.clamp(0.1, 4.0)) as u32;
         // Scripted input (KOF98_SCRIPT) drives player 1 for this frame; a real pad always wins.
         if let Some(script) = &self.script {
             let (p1, _p2) = script.pads(self.frames as usize);

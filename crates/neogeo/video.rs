@@ -24,6 +24,13 @@
 use crate::bus::VRAM_FIX;
 use crate::{Frame, SCREEN_H, SCREEN_W};
 
+/// The visible area does not start at raster line 0 (MAME `neogeo_spr.h`: `NEOGEO_VBEND` = `$10`,
+/// `NEOGEO_VBSTART` = `$F0`, so the visible window is raster lines 16..239 of a 264-line field).
+/// The cartridge positions everything relative to that window, so output line *N* has to sample
+/// raster line *N + `VBEND`*; rendering from raster 0 put the whole picture 16 lines low, which a
+/// pixel comparison against MAME showed immediately (`scripts/frame-compare.py`, dx=0 dy=16).
+pub const VBEND: u16 = 0x10;
+
 /// Horizontal zoom masks, verified on hardware (MAME `neogeo_spr.cpp:zoom_x_tables`). A set bit
 /// means "draw one source pixel here", MSB first.
 const ZOOM_X_TABLES: [u16; 16] = [
@@ -119,12 +126,15 @@ impl Lspc {
         // touching the board's RAM, which is what the DAC sees.
         let mut pal = palette.to_vec();
         for line in 0..SCREEN_H as u16 {
+            // `on_line` speaks output lines (that is what a raster effect schedules against); the
+            // layers are evaluated in raster space, which is 16 lines further down.
             on_line(line, &mut pal);
+            let raster = line + VBEND;
             if self.sprites_on {
-                self.draw_sprite_line(&mut frame, vram, &pal, sprite_rom, line);
+                self.draw_sprite_line(&mut frame, vram, &pal, sprite_rom, line, raster);
             }
             if self.fix_on {
-                self.draw_fix_line(&mut frame, vram, &pal, fix_rom, line);
+                self.draw_fix_line(&mut frame, vram, &pal, fix_rom, line, raster);
             }
         }
         frame
@@ -180,11 +190,11 @@ impl Lspc {
         out_line: u16,
     ) {
         let s = hd.scale.max(1);
-        let line = out_line as usize / s;
-        let sub_y = out_line as usize % s;
-        if line >= SCREEN_H {
+        if out_line as usize / s >= SCREEN_H {
             return;
         }
+        let line = out_line as usize / s + VBEND as usize;
+        let sub_y = out_line as usize % s;
         let row = line / 8;
         let py = line % 8;
         let stride = 8 * s;
@@ -236,10 +246,11 @@ impl Lspc {
             return;
         }
         let sub_y = out_line as usize % s;
+        let raster = native_line as u16 + VBEND;
         let tile_hd = 16 * s;
 
         // Same spans as the native renderer, so the shape cannot drift.
-        for span in self.sprite_spans(vram, native_line as u16) {
+        for span in self.sprite_spans(vram, raster) {
             let atlas_tile = hd.sprite_tile(span.code as usize);
             let row_hd = span.y as usize * s + sub_y;
             let mut mask = span.zoom_mask;
@@ -280,6 +291,7 @@ impl Lspc {
         vram: &[u16],
         palette: &[u16],
         fix_rom: &[u8],
+        out_line: u16,
         line: u16,
     ) {
         let row = (line / 8) as usize;
@@ -298,7 +310,11 @@ impl Lspc {
                     continue;
                 }
                 let rgb = palette_rgb(palette, bank * 16 + index as usize);
-                frame.put(col * 8 + px, line as usize, [rgb[0], rgb[1], rgb[2], 255]);
+                frame.put(
+                    col * 8 + px,
+                    out_line as usize,
+                    [rgb[0], rgb[1], rgb[2], 255],
+                );
             }
         }
     }
@@ -353,6 +369,12 @@ impl Lspc {
             if (0x140..=0x1F0).contains(&x) {
                 continue;
             }
+            // `x > 0x1F0` wraps around to the left edge (MAME's `draw_sprites` has a separate wrap
+            // branch for it): the first `0x200 - x` pixels are dropped and drawing continues from
+            // screen column 0. Mapping x to a negative column lets the callers' `0..SCREEN_W` check
+            // do exactly that, instead of clipping the sprite away entirely - which is what it used
+            // to do, and it cost 27 pixels on two frames of the reference cross-check.
+            let x = if x > 0x1F0 { x - 0x200 } else { x };
 
             let sprite_line = (line as i32 - y) & 0x1FF;
             let mut zoom_line = (sprite_line & 0xFF) as usize;
@@ -424,6 +446,7 @@ impl Lspc {
         vram: &[u16],
         palette: &[u16],
         sprite_rom: &[u8],
+        out_line: u16,
         line: u16,
     ) {
         for span in self.sprite_spans(vram, line) {
@@ -436,7 +459,11 @@ impl Lspc {
                         let index = sprite_tile_pixel(sprite_rom, span.code, sx as u32, span.y);
                         if index != 0 {
                             let rgb = palette_rgb(palette, span.bank * 16 + index as usize);
-                            frame.put(out_x as usize, line as usize, [rgb[0], rgb[1], rgb[2], 255]);
+                            frame.put(
+                                out_x as usize,
+                                out_line as usize,
+                                [rgb[0], rgb[1], rgb[2], 255],
+                            );
                         }
                     }
                     out_x += 1;
@@ -560,14 +587,33 @@ pub fn palette_ram_view(palette: &[u16]) -> Vec<u16> {
 /// lowest step from all three guns. The reference implementation of this board
 /// (`neogeorecomp/src/video.c:58-68`) is the source of the expressions below; the result is scaled
 /// by 255/63 because each gun is treated as six bits.
+/// The 5-bit -> 8-bit DAC tables, `[normal, dark]`, ported from MAME's `neogeo_v.cpp`
+/// (`create_rgb_lookups` + `emu/video/resnet.cpp` `compute_resistor_weights`).
+///
+/// MAME does not shift-and-multiply: it models the resistor ladder that actually drives the DAC
+/// ({3900, 2200, 1000, 470, 220} ohms) and scales so a full-scale code reaches 255. That is why the
+/// steps are irregular (`0, 8, 14, 22, 30, ...` rather than `0, 8, 16, 24, ...`), and why 0 really is
+/// black. The previous expansion was `(2*code + 1) * 255 / 63`, which was 4-8 levels too bright on
+/// every channel — a pixel comparison against MAME showed it as a uniform +4..+8 offset.
+const DAC_NORMAL: [u8; 32] = [
+    0, 8, 14, 22, 30, 38, 44, 52, 65, 73, 79, 86, 95, 103, 109, 117, 138, 146, 152, 160, 169, 176,
+    182, 190, 203, 211, 217, 225, 233, 241, 247, 255,
+];
+const DAC_DARK: [u8; 32] = [
+    0, 8, 14, 21, 30, 38, 44, 51, 64, 71, 77, 85, 94, 101, 107, 115, 136, 144, 150, 158, 166, 174,
+    180, 188, 200, 208, 214, 221, 230, 238, 244, 251,
+];
+
 pub fn palette_rgb(palette: &[u16], index: usize) -> [u8; 3] {
     let w = palette.get(index).copied().unwrap_or(0);
-    let dark = (w >> 15) & 1;
-    let r = (((w >> 7) & 0x1E) | ((w >> 14) & 1)) as u32;
-    let g = (((w >> 3) & 0x1E) | ((w >> 13) & 1)) as u32;
-    let b = ((((w as u32) << 1) & 0x1E) | (((w as u32) >> 12) & 1)) as u32;
-    let scale = |v: u32| (((v << 1) | (1 - dark as u32)) * 255 / 63) as u8;
-    [scale(r), scale(g), scale(b)]
+    let dark = ((w >> 15) & 1) as usize;
+    // Bit 15 picks the dark ladder; the three 5-bit codes are bits 14/11-8 (red), 13/7-4 (green)
+    // and 12/3-0 (blue), i.e. the LSB of each gun is shared from the top bits.
+    let r = (((w >> 7) & 0x1E) | ((w >> 14) & 1)) as usize;
+    let g = (((w >> 3) & 0x1E) | ((w >> 13) & 1)) as usize;
+    let b = ((((w as u32) << 1) & 0x1E) | (((w as u32) >> 12) & 1)) as usize;
+    let table = if dark == 0 { &DAC_NORMAL } else { &DAC_DARK };
+    [table[r], table[g], table[b]]
 }
 
 #[cfg(test)]
@@ -606,9 +652,11 @@ mod tests {
         // (The `$8600`/`$8680` "lists" are MAME-internal buffers, not game data.)
         let n = 1usize;
 
-        // Sprite 1: Y control -> y = 0x200 - (0xFF80 >> 7) = 1, and `rows = 1` (two tiles tall,
-        // so lines 1..=32 only; `rows == 0` is the hardware's "always on, wrapping" special case).
-        vram[0x8200 | n] = 0xFF81;
+        // Sprite 1: Y control -> y = VBEND + 1 (`0x200 - (y_control >> 7)`), and `rows = 1` (two
+        // tiles tall, so lines y..=y+31; `rows == 0` is the hardware's "always on, wrapping" case).
+        // Y is a *raster* line: the visible window starts at raster VBEND, so this lands on output
+        // line 1.
+        vram[0x8200 | n] = (((0x200 - (VBEND as i32 + 1)) as u16) << 7) | 0x0001;
         // Zoom: zoom_y = 0xFF (no vertical zoom), zoom_x = 0x0F (1:1).
         vram[0x8000 | n] = 0x0FFF;
         // X control: x = 0x0800 >> 7 = 16.
@@ -626,10 +674,10 @@ mod tests {
         lspc.set_zoom_rom(&[]); // no L0 ROM: "no zoom", which is right for zoom_y = 0xFF
         let frame = lspc.render(&vram, &palette, &[], &sprite_rom);
 
-        // The sprite starts at y = 1, so line 0 keeps the clear colour and line 1 has 16 pixels
-        // starting at x = 16.
+        // The sprite starts at raster line VBEND + 1 = output line 1, so output line 0 keeps the
+        // clear colour and line 1 has 16 pixels starting at x = 16.
         let clear = [0, 0, 0, 255];
-        let spans = lspc.sprite_spans(&vram, 1);
+        let spans = lspc.sprite_spans(&vram, VBEND + 1);
         assert_eq!(spans.len(), 1, "one sprite should cover line 1");
         assert_eq!(spans[0].x, 16);
         assert_eq!(spans[0].code, 0);
@@ -652,7 +700,7 @@ mod tests {
         // the code's low three bits, so the sprite cycles through consecutive tiles.
         let mut vram = vec![0u16; VRAM_WORDS];
         let n = 1usize;
-        vram[0x8200 | n] = 0xFF81; // y = 1, rows = 1
+        vram[0x8200 | n] = (((0x200 - (VBEND as i32 + 1)) as u16) << 7) | 0x0001; // y = VBEND+1, rows = 1
         vram[0x8000 | n] = 0x0FFF; // no zoom, 1:1 horizontally
         vram[0x8400 | n] = 0x0800; // x = 16
         let offs = n << 6;
@@ -776,6 +824,156 @@ mod tests {
     /// before the write, the bottom half the colour after it. That is exactly what a hit flash or a
     /// transformation does on the hardware, and it is only correct with per-scanline rendering.
     #[test]
+    fn the_fix_layer_starts_at_raster_line_vbend() {
+        // The visible window is raster lines `VBEND`.., so FIX row 0 (raster 0..7) is *above* the
+        // screen and FIX row `VBEND / 8` = 2 is the first visible one. Rendering from raster 0 put the
+        // whole picture 16 lines low; nothing pinned the origin, so the bug survived until the MAME
+        // comparison (`docs/PICTURE-4K.md` §8) showed the picture was 16 lines down.
+        assert_eq!(VBEND, 0x10, "MAME neogeo_spr.h: NEOGEO_VBEND");
+        let mut vram = vec![0u16; VRAM_WORDS];
+        // Every FIX cell defaults to tile 3 (all-transparent), so only the two cells set below draw.
+        for col in 0..(SCREEN_W as usize / 8) {
+            for row in 0..32usize {
+                vram[VRAM_FIX as usize + col * 32 + row] = 0x0003;
+            }
+        }
+        // Column 0, FIX row 0 -> tile 0 (white), FIX row 2 -> tile 1 (blue).
+        vram[VRAM_FIX as usize + 0 * 32 + 0] = 0x0000;
+        vram[VRAM_FIX as usize + 0 * 32 + 2] = 0x0001;
+        let mut fix = vec![0u8; 32 * 4];
+        for b in &mut fix[0..32] {
+            *b = 0x11; // tile 0: every pixel index 1
+        }
+        for b in &mut fix[32..64] {
+            *b = 0x22; // tile 1: every pixel index 2
+        }
+        // tile 2 and tile 3 stay zeroed: index 0, i.e. transparent.
+        let mut palette = vec![0u16; 16 * 16];
+        palette[1] = 0x7FFF; // white
+        palette[2] = 0x000F; // blue (the low nibble is the blue gun's MSBs)
+        let lspc = Lspc::new();
+        let frame = lspc.render(&vram, &palette, &fix, &[]);
+
+        let white = [255, 255, 255, 255];
+        let blue = [0, 0, 247, 255];
+        // Output row 0 comes from raster line 16 = FIX row 2, so it is blue, not white.
+        assert_eq!(
+            frame.get(0, 0),
+            blue,
+            "output row 0 must sample raster line VBEND"
+        );
+        // FIX row 0 is entirely off-screen: no white anywhere in the first 8 output rows.
+        for y in 0..8usize {
+            for x in 0..320usize {
+                assert_ne!(
+                    frame.get(x, y),
+                    white,
+                    "FIX row 0 lies above the visible window but was drawn at ({x},{y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_sticky_and_zoom_sprite_path_matches_the_hardware_rule() {
+        // Every other sprite test uses `zoom_y = 0xFF` (no zoom) and no zoom ROM, so the vertical-zoom
+        // path — the `000-lo.lo` lookup, the sticky form's mirroring about its middle, and the invert
+        // toggling — had no coverage at all. This transcribes MAME `neogeo_spr.cpp` `draw_sprites`
+        // literally and compares it against `sprite_spans` for every scanline of a sticky sprite.
+        const ZOOM_Y: u8 = 3;
+        const ROWS: i32 = 0x30; // >= 0x20: the sticky form
+        let mut zoom_rom = vec![0u8; 0x10000];
+        for zy in 0..0x100usize {
+            for line in 0..0x100usize {
+                // entry -> sprite_y = line & 0x0f, tile = line >> 4
+                zoom_rom[(zy << 8) | line] = line as u8;
+            }
+        }
+
+        let mut vram = vec![0u16; VRAM_WORDS];
+        let n = 1usize;
+        // y = 0, sticky rows, zoom_y from the control word, zoom_x = 0x0F (1:1 horizontally).
+        vram[0x8200 | n] = ((0x200u16) << 7) | (ROWS as u16);
+        vram[0x8000 | n] = 0x0F00 | ZOOM_Y as u16;
+        vram[0x8400 | n] = 0x0800; // x = 16
+                                   // Tile list: entry k holds the code word k, so `span.code` == the reference's `tile`.
+        for k in 0..0x20usize {
+            vram[(n << 6) | (k * 2)] = k as u16;
+            vram[(n << 6) | (k * 2 + 1)] = 0x0000; // attr: no flips, no auto-animation
+        }
+
+        let mut lspc = Lspc::new();
+        lspc.set_zoom_rom(&zoom_rom);
+
+        let mut checked = 0;
+        for scanline in 0..0x200i32 {
+            // Reference, transcribed from MAME.
+            let sprite_line = (scanline - 0) & 0x1FF;
+            let mut invert = sprite_line & 0x100 != 0;
+            let mut zoom_line = (sprite_line & 0xFF) as i32;
+            if invert {
+                zoom_line ^= 0xFF;
+            }
+            let period = ((ZOOM_Y as i32 + 1) << 1).max(1);
+            let mut zl = zoom_line % period;
+            if zl > ZOOM_Y as i32 {
+                zl = period - 1 - zl;
+                invert = !invert;
+            }
+            let entry = zoom_rom[((ZOOM_Y as usize) << 8) | (zl as usize)];
+            let mut ref_y = (entry & 0x0F) as u32;
+            let mut ref_tile = (entry >> 4) as u32;
+            if invert {
+                ref_y ^= 0x0F;
+                ref_tile ^= 0x1F;
+            }
+
+            let spans = lspc.sprite_spans(&vram, scanline as u16);
+            assert_eq!(
+                spans.len(),
+                1,
+                "one sticky sprite covers every line ({scanline})"
+            );
+            assert_eq!(spans[0].y, ref_y, "sprite_y at scanline {scanline}");
+            assert_eq!(spans[0].code, ref_tile, "tile at scanline {scanline}");
+            checked += 1;
+        }
+        assert_eq!(checked, 0x200);
+    }
+
+    #[test]
+    fn a_sprite_past_x_1f0_wraps_to_the_left_edge() {
+        // MAME's `draw_sprites` has a separate wrap branch: for `x > 0x1f0` the first
+        // `0x200 - x` pixels are dropped and drawing continues from screen column 0. Clipping such a
+        // sprite away instead cost 27 pixels on two frames of the reference cross-check.
+        let mut vram = vec![0u16; VRAM_WORDS];
+        let n = 1usize;
+        // x = 0x1FA -> the first 6 of 16 pixels fall off the right edge, the other 10 draw at 0..9.
+        vram[0x8200 | n] = (((0x200 - (VBEND as i32 + 1)) as u16) << 7) | 0x0001;
+        vram[0x8000 | n] = 0x0FFF; // no zoom, 1:1
+        vram[0x8400 | n] = 0x1FA << 7;
+        vram[(n << 6) | 0] = 0x0000;
+        vram[(n << 6) | 1] = 0x0000;
+        let sprite_rom = vec![0xFFu8; 128 * 2];
+        let mut palette = vec![0u16; 16 * 16];
+        palette[15] = 0x7FFF;
+        let mut lspc = Lspc::new();
+        lspc.set_zoom_rom(&[]);
+        let frame = lspc.render(&vram, &palette, &[], &sprite_rom);
+
+        let lit = [0, 0, 0, 255];
+        // Column 0 comes from the 7th source pixel, which exists - the sprite is not clipped away.
+        assert_ne!(
+            frame.get(0, 1),
+            lit,
+            "a sprite at x=0x1FA must wrap onto the left edge, not vanish"
+        );
+        // Ten of the sixteen pixels land on screen (0..=9), the rest wrap past 0x1FF and are dropped.
+        let on_screen = (0..320).filter(|&x| frame.get(x, 1) != lit).count();
+        assert_eq!(on_screen, 10, "0x200 - 0x1FA = 6 pixels are dropped, 10 remain");
+    }
+
+    #[test]
     fn a_palette_write_affects_only_the_lines_after_it() {
         let mut lspc = Lspc::new();
         let mut vram = vec![0u16; 0x10000];
@@ -820,20 +1018,21 @@ mod tests {
 
     #[test]
     fn palette_expansion_matches_the_dac() {
-        // dark = 0, all guns 0 -> the DAC's lowest step is present, so not pure black.
+        // The values are MAME's resistor-ladder DAC (`neogeo_v.cpp` `create_rgb_lookups`), not a
+        // shift: the steps are 0, 8, 14, 22, 30, ... and a zero code is true black on both ladders.
         let mut pal = vec![0u16; 4];
         pal[0] = 0x0000;
-        assert_eq!(palette_rgb(&pal, 0), [4, 4, 4]);
-        // dark = 1 and every gun 0 -> true black.
+        assert_eq!(palette_rgb(&pal, 0), [0, 0, 0], "zero code is black");
+        // dark = 1 and every gun 0 -> the dark ladder, also black.
         pal[1] = 0x8000;
         assert_eq!(palette_rgb(&pal, 1), [0, 0, 0]);
+        // Code 1 on the red gun only: bit 14 is red's shared LSB.
+        pal[2] = 0x4000;
+        assert_eq!(palette_rgb(&pal, 2), [DAC_NORMAL[1], 0, 0]);
+        assert_eq!(DAC_NORMAL[1], 8, "the second DAC step is 8, not 16");
         // Full white in this format: all five-bit fields set and the shared low bits clear.
-        pal[2] = 0x7FFF;
-        let white = palette_rgb(&pal, 2);
-        assert!(
-            white[0] > 240 && white[1] > 240 && white[2] > 240,
-            "white was {white:?}"
-        );
+        pal[3] = 0x7FFF;
+        assert_eq!(palette_rgb(&pal, 3), [255, 255, 255]);
     }
 
     /// An HD atlas at scale 1 must reproduce the native renderer exactly, so the opt-in path can

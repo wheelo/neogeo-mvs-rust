@@ -499,7 +499,15 @@ static NSString *configPath(void) {
     if (!_game || !_ring) return;
     const NSUInteger frames = 811;              // 48000 / 59.19, one board frame
     if (_writePos - _readPos + frames > _ringFrames) {
-        return;                                  // the device is behind; drop this slice rather than block
+        // The device is behind; drop this slice rather than block. Count it: repeated drops are
+        // audible as clicks/buzz, so "how often" has to be a number.
+        static uint64_t drops = 0;
+        if (++drops <= 5 || drops % 200 == 0) {
+            fprintf(stderr, "kof98-rust: audio ring overrun, dropped slice #%llu (fill %lu of %lu)\n",
+                    (unsigned long long)drops,
+                    (unsigned long)(_writePos - _readPos), (unsigned long)_ringFrames);
+        }
+        return;
     }
     int16_t slice[811 * 2];
     BOOL forceTone = 0;

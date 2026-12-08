@@ -29,32 +29,120 @@ pub struct VerifiedPalette {
 
 /// KOF '98, costume A of each character (`KOF98人物颜色数据.txt`).
 pub const KOF98: &[VerifiedPalette] = &[
-    VerifiedPalette { character: "KYO", p2_address: 0x2D97F2, first_word: 0xFF7F },
-    VerifiedPalette { character: "BENIMARU", p2_address: 0x2D9FF2, first_word: 0xEB4F },
-    VerifiedPalette { character: "DAIMON", p2_address: 0x2DA7F2, first_word: 0xC96F },
-    VerifiedPalette { character: "TERRY", p2_address: 0x2DAFF2, first_word: 0xDA6F },
-    VerifiedPalette { character: "ANDY", p2_address: 0x2DB7F2, first_word: 0x0000 },
-    VerifiedPalette { character: "JOE", p2_address: 0x2DBFF2, first_word: 0x0000 },
-    VerifiedPalette { character: "RYO", p2_address: 0x2DC7F2, first_word: 0x0000 },
-    VerifiedPalette { character: "ROBERT", p2_address: 0x2DCFF2, first_word: 0x0000 },
-    VerifiedPalette { character: "IORI", p2_address: 0x2E6FF2, first_word: 0x0000 },
-    VerifiedPalette { character: "MAI", p2_address: 0x2E17F2, first_word: 0x0000 },
-    VerifiedPalette { character: "CHIZURU", p2_address: 0x2E0FF2, first_word: 0x0000 },
-    VerifiedPalette { character: "SHINGO", p2_address: 0x2EBFF2, first_word: 0x0000 },
-    VerifiedPalette { character: "YURI", p2_address: 0x2DD7F2, first_word: 0x0000 },
-    VerifiedPalette { character: "LEONA", p2_address: 0x2DDFF2, first_word: 0x0000 },
+    VerifiedPalette {
+        character: "KYO",
+        p2_address: 0x2D97F2,
+        first_word: 0xFF7F,
+    },
+    VerifiedPalette {
+        character: "BENIMARU",
+        p2_address: 0x2D9FF2,
+        first_word: 0xEB4F,
+    },
+    VerifiedPalette {
+        character: "DAIMON",
+        p2_address: 0x2DA7F2,
+        first_word: 0xC96F,
+    },
+    VerifiedPalette {
+        character: "TERRY",
+        p2_address: 0x2DAFF2,
+        first_word: 0xDA6F,
+    },
+    VerifiedPalette {
+        character: "ANDY",
+        p2_address: 0x2DB7F2,
+        first_word: 0x0000,
+    },
+    VerifiedPalette {
+        character: "JOE",
+        p2_address: 0x2DBFF2,
+        first_word: 0x0000,
+    },
+    VerifiedPalette {
+        character: "RYO",
+        p2_address: 0x2DC7F2,
+        first_word: 0x0000,
+    },
+    VerifiedPalette {
+        character: "ROBERT",
+        p2_address: 0x2DCFF2,
+        first_word: 0x0000,
+    },
+    VerifiedPalette {
+        character: "IORI",
+        p2_address: 0x2E6FF2,
+        first_word: 0x0000,
+    },
+    VerifiedPalette {
+        character: "MAI",
+        p2_address: 0x2E17F2,
+        first_word: 0x0000,
+    },
+    VerifiedPalette {
+        character: "CHIZURU",
+        p2_address: 0x2E0FF2,
+        first_word: 0x0000,
+    },
+    VerifiedPalette {
+        character: "SHINGO",
+        p2_address: 0x2EBFF2,
+        first_word: 0x0000,
+    },
+    VerifiedPalette {
+        character: "YURI",
+        p2_address: 0x2DD7F2,
+        first_word: 0x0000,
+    },
+    VerifiedPalette {
+        character: "LEONA",
+        p2_address: 0x2DDFF2,
+        first_word: 0x0000,
+    },
 ];
 
 /// KOF '97, costume A (`KOF97人物颜色数据.txt`).
 pub const KOF97: &[VerifiedPalette] = &[
-    VerifiedPalette { character: "KYO KUSANAGI", p2_address: 0x2D1FF2, first_word: 0x0000 },
-    VerifiedPalette { character: "BENIMARU NIKAIDO", p2_address: 0x2D27F2, first_word: 0x0000 },
-    VerifiedPalette { character: "TERRY BOGARD", p2_address: 0x2D37F2, first_word: 0x0000 },
-    VerifiedPalette { character: "ANDY BOGARD", p2_address: 0x2D3FF2, first_word: 0x0000 },
-    VerifiedPalette { character: "JOE HIGASHI", p2_address: 0x2D47F2, first_word: 0x0000 },
-    VerifiedPalette { character: "RYO SAKAZAKI", p2_address: 0x2D4FF2, first_word: 0x0000 },
-    VerifiedPalette { character: "ROBERT GARCIA", p2_address: 0x2D57F2, first_word: 0x0000 },
-    VerifiedPalette { character: "IORI YAGAMI", p2_address: 0x2DF7F2, first_word: 0x0000 },
+    VerifiedPalette {
+        character: "KYO KUSANAGI",
+        p2_address: 0x2D1FF2,
+        first_word: 0x0000,
+    },
+    VerifiedPalette {
+        character: "BENIMARU NIKAIDO",
+        p2_address: 0x2D27F2,
+        first_word: 0x0000,
+    },
+    VerifiedPalette {
+        character: "TERRY BOGARD",
+        p2_address: 0x2D37F2,
+        first_word: 0x0000,
+    },
+    VerifiedPalette {
+        character: "ANDY BOGARD",
+        p2_address: 0x2D3FF2,
+        first_word: 0x0000,
+    },
+    VerifiedPalette {
+        character: "JOE HIGASHI",
+        p2_address: 0x2D47F2,
+        first_word: 0x0000,
+    },
+    VerifiedPalette {
+        character: "RYO SAKAZAKI",
+        p2_address: 0x2D4FF2,
+        first_word: 0x0000,
+    },
+    VerifiedPalette {
+        character: "ROBERT GARCIA",
+        p2_address: 0x2D57F2,
+        first_word: 0x0000,
+    },
+    VerifiedPalette {
+        character: "IORI YAGAMI",
+        p2_address: 0x2DF7F2,
+        first_word: 0x0000,
+    },
 ];
 
 /// The program ROM is `P1` (1 MiB, fixed) followed by `P2` (4 MiB, banked): a `P2`-relative address
@@ -93,8 +181,8 @@ mod tests {
     use super::*;
 
     fn local_program(name: &str) -> Option<Vec<u8>> {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(format!(".roms-local/{name}"));
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(".roms-local/{name}"));
         std::fs::read(path).ok()
     }
 
@@ -115,9 +203,16 @@ mod tests {
                     );
                 }
                 // A palette that is entirely black is a wrong address, not a valid colour set.
-                assert!(words.iter().any(|&w| w != 0), "{}: palette is all zeros", entry.character);
+                assert!(
+                    words.iter().any(|&w| w != 0),
+                    "{}: palette is all zeros",
+                    entry.character
+                );
             }
-            eprintln!("checked {} KOF '98 palettes against the cartridge", KOF98.len());
+            eprintln!(
+                "checked {} KOF '98 palettes against the cartridge",
+                KOF98.len()
+            );
         } else {
             eprintln!("skipping: no local p1.bin");
         }
@@ -130,20 +225,30 @@ mod tests {
             return;
         };
         let expected: [u16; 15] = [
-            0xFF7F, 0xDA6F, 0xA63F, 0x743E, 0x3278, 0x1164, 0x0000, 0xDD4C, 0x8967, 0x4624,
-            0x4205, 0x3224, 0x2133, 0x1161, 0x0000,
+            0xFF7F, 0xDA6F, 0xA63F, 0x743E, 0x3278, 0x1164, 0x0000, 0xDD4C, 0x8967, 0x4624, 0x4205,
+            0x3224, 0x2133, 0x1161, 0x0000,
         ];
         let words = read_palette(&program, 0x2D97F2).expect("KYO's palette address");
-        assert_eq!(&words[..15], &expected, "KYO's palette does not match the reference");
+        assert_eq!(
+            &words[..15],
+            &expected,
+            "KYO's palette does not match the reference"
+        );
     }
 
     #[test]
     fn palette_words_expand_through_the_dac() {
-        // Not 5:5:4: each gun is five bits plus a shared low bit, and bit 15 is a dark flag.
+        // Not 5:5:4: each gun is five bits plus a shared low bit, and bit 15 selects the dark ladder.
+        // The steps come from MAME's resistor-ladder DAC, so a zero code is black on both ladders.
         assert_eq!(to_rgb(0x8000), [0, 0, 0], "dark with no gun bits is black");
-        assert!(to_rgb(0x0000)[0] > 0, "without dark, the DAC's lowest step is visible");
+        assert_eq!(to_rgb(0x0000), [0, 0, 0], "and so is a lit code 0");
+        assert_eq!(
+            to_rgb(0x4000),
+            [8, 0, 0],
+            "code 1 on red is the DAC's second step (8)"
+        );
         let white = to_rgb(0x7FFF);
-        assert!(white.iter().all(|&c| c > 240), "white was {white:?}");
+        assert_eq!(white, [255, 255, 255], "full scale reaches 255");
     }
 
     #[test]

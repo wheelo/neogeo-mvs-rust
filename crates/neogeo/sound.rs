@@ -28,6 +28,10 @@ pub struct Sound {
     m1: Vec<u8>,
     /// The BIOS's own sound program (`sm1.sm1`), which the Z80 runs at power-on.
     sm1: Vec<u8>,
+    /// The ADPCM sample ROM. ADPCM-B's `$18` data register reads it as a side effect (a "dummy
+    /// read" cycle), so the write path needs it; `Sound` holds it rather than threading it through
+    /// every `run` call.
+    samples: Vec<u8>,
     /// Which of the two the Z80 sees; a system-latch bit switches it.
     pub use_bios_sound: bool,
     banks: [u32; 4],
@@ -54,6 +58,9 @@ pub struct Sound {
     pub stop_all: u64,
     /// How many opcode fetches have been echoed to the console (capped).
     op_logged: u32,
+    /// `KOF98_Z80_PC_SAMPLE=<frame>`: histogram of Z80 PC buckets over that frame.
+    z80_sample_frame: Option<u64>,
+    z80_pages: Vec<u32>,
     /// Histogram of the note value (D) at the M1's note dispatcher `$0368`. If this is nearly all
     /// zero, the song is asking for silence, not for notes.
     pub note_value_hist: [u32; 256],
@@ -114,6 +121,7 @@ impl Sound {
             z80: Z80::new(),
             ram: vec![0; 0x800],
             m1,
+            samples: Vec::new(),
             sm1: Vec::new(),
             use_bios_sound: true,
             // The power-on banks the hardware starts with.
@@ -134,6 +142,10 @@ impl Sound {
             song_start: 0,
             stop_all: 0,
             op_logged: 0,
+            z80_sample_frame: std::env::var("KOF98_Z80_PC_SAMPLE")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok()),
+            z80_pages: vec![0u32; 0x1000],
             note_value_hist: [0; 256],
             addr_latch_hist: [0; 256],
             orphan_latch: 0,
@@ -160,6 +172,11 @@ impl Sound {
     }
 
     /// Give the board the BIOS's sound program (run at power-on in place of the cartridge's M1).
+    /// Give the board the ADPCM sample ROM (`V1`..). Only the `$18` dummy-read path needs it.
+    pub fn set_samples(&mut self, samples: Vec<u8>) {
+        self.samples = samples;
+    }
+
     pub fn set_bios_sound(&mut self, sm1: Vec<u8>) {
         self.sm1 = sm1;
         // Power-on state, as on the board: the system latch's fix/Z80 ROM bit starts at 0, which
@@ -219,6 +236,25 @@ impl Sound {
     /// One byte of the sound RAM (diagnostics: the M1 keeps its music chain state at `$FA1D`/`$FA1E`).
     pub fn ram_byte(&self, addr: u16) -> u8 {
         self.ram[(addr as usize) & 0x7FF]
+    }
+
+    /// `KOF98_Z80_PC_SAMPLE=<frame>`: the hottest 16-byte PC buckets of the sampled frame.
+    pub fn z80_hot_buckets(&self) -> Vec<(u32, u32)> {
+        let mut v: Vec<(u32, u32)> = self
+            .z80_pages
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| **n > 0)
+            .map(|(i, n)| (i as u32 * 16, *n))
+            .collect();
+        v.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+        v.truncate(8);
+        v
+    }
+
+    /// The whole 2 KiB of sound RAM, for before/after snapshots (`KOF98_SND_SNAP_AT`).
+    pub fn ram(&self) -> &[u8] {
+        &self.ram
     }
 
     pub fn ram_debug(&self, from: u16, len: usize) -> String {
@@ -340,6 +376,11 @@ impl Sound {
                 );
             }
             self.visited[(self.z80.pc as usize) & 0xFFFF] = true;
+            if self.z80_sample_frame
+                == Some(self.z80.cycles / (crate::bus::FRAME_CYCLES / Z80_CLOCK_DIVISOR))
+            {
+                self.z80_pages[((self.z80.pc as usize) >> 4) & 0xFFF] += 1;
+            }
             if std::env::var("KOF98_SND_TRACE").is_ok()
                 && (self.z80.pc == 0x0066 || self.z80.pc == 0x0038)
                 && !self.trace_vec[if self.z80.pc == 0x0066 { 0 } else { 1 }]
@@ -485,7 +526,7 @@ impl Z80Bus for Sound {
             // `KOF98_SND_EVENTS`: who initialises the channel structs at `$F9DB` (5 bytes each)?
             // `$1DB0` is the only symbolic reference in the ROM, so a write probe is the short way
             // to the routine that should load a song into them.
-            if (0xF9DB..=0xF9F3).contains(&addr) && std::env::var_os("KOF98_SND_EVENTS").is_some() {
+            if (0xF9DB..=0xF9FC).contains(&addr) && std::env::var_os("KOF98_SND_EVENTS").is_some() {
                 let pc = self.step_pc;
                 eprintln!("  [chw] ${addr:04x} = {value:#04x} pc=${pc:04x}");
             }
@@ -544,8 +585,7 @@ impl Z80Bus for Sound {
                 // it in A, `IN r,(C)` in B); the Z80 hands it in `port`'s high byte. Reading it back
                 // from `self.z80` is wrong here: the executing CPU is moved out into a local during
                 // `step` (see `run`), so `self.z80` is a fresh dummy whose `port_high` is always 0.
-                // That made every bank select write 0 and every `$8000-$FFFF` window read offset 0,
-                // so the driver played garbage song pointers and the match went silent.
+                // That made every bank select write 0 and every `$8000-$FFFF` window read offset 0.
                 self.banks[window] = ((port >> 8) as u32).wrapping_mul(UNIT[window]);
                 0
             }
@@ -600,7 +640,7 @@ impl Z80Bus for Sound {
                         _ => {}
                     }
                 }
-                self.ym.write(low, value)
+                self.ym.write_with_rom(low, value, &self.samples)
             }
             0x08 => {
                 self.nmi_enabled = (port as u8) & 0x10 == 0;
