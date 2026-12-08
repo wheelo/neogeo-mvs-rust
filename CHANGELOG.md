@@ -39,6 +39,17 @@ Dates are the day the change landed in this tree. This project ships **no game d
   Verified with `scripts/ymfm_ref.cpp` (now dumps `data[2]`) vs `ssg_trace`: two tone/noise/envelope
   sequences match **sample-for-sample (100 %, max abs diff 0)**. `docs/AUDIO-FIXES.md`.
 - Known gaps: LFO (PM/AM) unmodelled; ADPCM gain / register timing not bit-exact.
+- **Vendored engine synced with `portable-kof98`:** the YM2610 now has two opt-in key-on traces,
+  `KOF98_A_TRACE=1` and `KOF98_B_TRACE=1`, which print each ADPCM-A/B key-on with the V-ROM window it
+  will play (channel, `start`/`end`, level, pan, chip tick). Silent unless set, like `KOF98_YM_TRACE`.
+  `docs/AUDIO-RADAR.md` §6-7.
+
+### Findings (the ADPCM-A key-on wave, re-measured)
+- The 270 ADPCM-A key-ons in the reference 2600-frame run are all well formed: `start < end` every time
+  (1,536 … 34,560 bytes), non-zero level, pan 1-3 (never the silent 0), and no channel keyed twice in
+  one tick. The "32 key-ons where MAME keys 0" figure in `docs/AUDIO-RADAR.md` §3 does not reproduce
+  and is now marked historical there; the MAME side is still unmeasured on this machine, so this is
+  "well formed", not "matches MAME". `docs/AUDIO-RADAR.md` §7.
 
 ### Findings (single keyed FM channel, before the port)
 - Both chips produced the same peak (16336) but essentially uncorrelated waveforms (**r ≈ 0.01**) — the

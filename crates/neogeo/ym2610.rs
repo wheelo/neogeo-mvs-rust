@@ -1064,6 +1064,17 @@ impl Ym2610 {
                 if value & (1 << ch) != 0 {
                     if !off {
                         self.stats.adpcm_a_keyons += 1;
+                        if std::env::var_os("KOF98_A_TRACE").is_some() {
+                            eprintln!(
+                                "[a] key-on ch{ch} n={} start=${:06x} end=${:06x} level=${:02x} pan={} tick={}",
+                                self.stats.adpcm_a_keyons,
+                                self.adpcm_start(ch) << ADPCM_ADDRESS_SHIFT,
+                                (self.adpcm_end(ch) + 1) << ADPCM_ADDRESS_SHIFT,
+                                self.adpcm_level(ch),
+                                self.adpcm_pan(ch),
+                                self.ticks
+                            );
+                        }
                     }
                     if off {
                         self.adpcm_a[ch].playing = false;
@@ -1122,7 +1133,21 @@ impl Ym2610 {
                 eprintln!("[ym] ADPCM-B control $10 = {value:#04x}");
             }
         }
-        self.stats.adpcm_b_keyons += (reg == 0x00 && value & 0x80 != 0 && value & 0x01 == 0) as u64;
+        if std::env::var_os("KOF98_B_TRACE").is_some() && reg != 0x00 {
+            eprintln!("[b] ${:02x} = ${:02x}", reg, value);
+        }
+        let keyon = reg == 0x00 && value & 0x80 != 0 && value & 0x01 == 0;
+        self.stats.adpcm_b_keyons += keyon as u64;
+        if keyon && std::env::var_os("KOF98_B_TRACE").is_some() {
+            eprintln!(
+                "[b] key-on start=${:06x} end=${:06x} level=${:02x} pan=${:02x} n={}",
+                self.adpcm_b.start() << ADPCM_ADDRESS_SHIFT,
+                ((self.adpcm_b.end() + 1) << ADPCM_ADDRESS_SHIFT).saturating_sub(1),
+                self.adpcm_b.regs[0x0B],
+                self.adpcm_b.regs[0x01],
+                self.stats.adpcm_b_keyons
+            );
+        }
         self.adpcm_b.write(reg, value, rom);
     }
 

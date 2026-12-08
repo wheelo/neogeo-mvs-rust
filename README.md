@@ -3,15 +3,11 @@
 [![ci](https://github.com/wheelo/neogeo-mvs-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/wheelo/neogeo-mvs-rust/actions/workflows/ci.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen.svg)](#build-and-use)
-[![tests: 91](https://img.shields.io/badge/tests-91-brightgreen.svg)](#build-and-use)
+[![tests: 105](https://img.shields.io/badge/tests-105-brightgreen.svg)](#build-and-use)
 [![no game data](https://img.shields.io/badge/ships%20no-game%20data-lightgrey.svg)](#legal)
 
 > **A readable Neo Geo MVS board model in Rust, with a native 4K presentation pipeline.** One board,
 > many cartridges — KOF '98, KOF '97, and the next one is a table row and a 20-line `main.rs`.
-
-This repository is the merged form of `portable-kof98` + `portable-kof97`, which were 95% the same code:
-the second was a 22-line cartridge layer on top of the first. Keeping them apart only duplicated the
-presenter, the GPU filters and every fix.
 
 | | |
 |---|---|
@@ -37,7 +33,7 @@ crates/neogeo/src/
 
 ```sh
 cargo build --release --offline        # builds neogeo-mvs, kof98 and kof97
-cargo test  --release --offline        # 91 board tests
+cargo test  --release --offline        # 105 board tests
 
 ./target/release/kof98 verify  /path/to/kof98          # sizes + CRC-32 of every part
 ./target/release/kof98 run     /path/to/kof98 --bios /path/to/bios --instructions 120000000 --shot f.png
@@ -160,7 +156,7 @@ build and test in a plain container. The macOS app cannot (Objective-C + Metal).
 
 ```sh
 docker build -t neogeo-mvs .
-docker run --rm neogeo-mvs                                   # 91 board tests
+docker run --rm neogeo-mvs                                   # 105 board tests
 docker run --rm -v "$PWD/roms:/roms" neogeo-mvs kof98 verify /roms
 ```
 

@@ -155,4 +155,35 @@ KOF98_YM_TRACE=1 portable-kof98 audio .roms-local --bios .roms-local/bios \
 
 # per-generator levels, in the normal summary line
 portable-kof98 audio ... | grep 'ym2610 levels'
+
+# every ADPCM-A / ADPCM-B key-on, with the sample window it will play
+KOF98_A_TRACE=1 portable-kof98 audio ... 2>&1 | grep '\[a\] key-on'
+KOF98_B_TRACE=1 portable-kof98 audio ... 2>&1 | grep '\[b\] key-on'
 ```
+
+## 7. Re-measured 2026-12-08: the ADPCM-A key-on wave is well formed
+
+§3 and §5.1 above count **32 ADPCM-A key-ons against MAME's 0** and call the difference the next
+thing to chase. That figure does not reproduce on the current tree: the same command in §6 reports
+`ADPCM-A 2178 writes (key-ons 270)` over 2600 frames, and dumping all 270 shows a normal percussion
+part rather than spurious retriggers:
+
+| property of the 270 key-ons | measured |
+|---|---|
+| `start < end` | 270 / 270 |
+| sample length | 1,536 … 34,560 bytes (0x600 … 0x8700) |
+| per-channel level (`$108+ch`, low 5 bits) | never 0 (range `$08` … `$1f`) |
+| pan (`$108+ch` bits 6-7) | 1, 2 or 3 — never 0, which would be silent |
+| same channel keyed twice in one tick | 0 |
+| shortest re-trigger of a channel | 256 ticks (ch3); every other channel ≥ 5,248 |
+| distribution over the six channels | ch0 90, ch1 43, ch2 45, ch3 38, ch4 29, ch5 25 |
+
+So the ADPCM-A side is internally consistent: six channels, real V-ROM windows, audible levels, and
+no double-triggering. The `$100` writes that §3 attributed to a driver divergence are not visible as
+invalid key-ons here.
+
+**What this does *not* settle.** The MAME side of §3 has not been re-measured — its per-register tap
+still segfaults on this machine (§5.4), so `270` has no MAME counterpart in this tree. The honest
+statement is "the board's ADPCM-A playback is well formed", not "it now matches MAME". If the
+numbers in §3 came from an earlier driver path (before the Z80 window/bank fix in `AUDIO-EVENTS.md`
+§19) or a shorter input script, that superseded figure should be treated as historical.

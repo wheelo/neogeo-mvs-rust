@@ -72,7 +72,7 @@ screenshots, `*.hdat` (HD atlases), `*.wav`.
 ## 5. Three gates before publishing
 
 ```sh
-cargo test --offline            # 91 tests in the board repo
+cargo test --offline            # 105 tests in the board repo
 cargo build --release --offline
 app/macos/build.sh              # produces the .app (do not commit dist/)
 ```
