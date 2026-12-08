@@ -40,7 +40,7 @@ printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
   "<key>CFBundleName</key><string>$name</string>" \
   "<key>CFBundleDisplayName</key><string>$name</string>" \
   '<key>CFBundlePackageType</key><string>APPL</string>' \
-  '<key>CFBundleShortVersionString</key><string>0.1.0</string>' \
+  '<key>CFBundleShortVersionString</key><string>0.2.0</string>' \
   '<key>CFBundleVersion</key><string>1</string>' \
   '<key>LSMinimumSystemVersion</key><string>14.0</string>' \
   '<key>LSApplicationCategoryType</key><string>public.app-category.action-games</string>' \

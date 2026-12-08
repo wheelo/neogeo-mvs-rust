@@ -2,7 +2,11 @@
 
 Dates are the day the change landed in this tree. This project ships **no game data**, ever.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-08
+
+Second public cut. The match is no longer silent (the Z80's banked `$8000-$FFFF` windows returned
+offset 0), FM and SSG are bit-exact against `ymfm`, and the vendored engine carries the ADPCM key-on
+traces plus the re-measured ADPCM-A wave from `portable-kof98`.
 
 ### Fixed
 - **The match is no longer silent: every `$8000-$FFFF` ROM window read returned offset 0.**
